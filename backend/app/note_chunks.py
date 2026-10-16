@@ -8,10 +8,10 @@ from pydantic import BaseModel, Field
 from .atomic_io import atomic_write_json
 from .llm import (
     LLMError,
+    NoteChunkResult,
     anchor_note_draft_to_segments,
     build_chunk_prompt,
     call_note_model,
-    chunk_segments,
     generate_note_draft,
     reduce_note_drafts,
     render_transcript_lines,
@@ -53,8 +53,7 @@ def chunk_index_path(job_dir: Path) -> Path:
 def save_note_chunks(
     job_dir: Path,
     segments: list[TranscriptSegment],
-    chunk_segment_lists: list[list[TranscriptSegment]],
-    chunk_drafts: list[NoteDraft],
+    results: list[NoteChunkResult],
 ) -> NoteChunkIndex:
     """Persist chunk metadata and individual drafts after generation."""
     out_dir = chunks_dir(job_dir)
@@ -63,18 +62,19 @@ def save_note_chunks(
     # Track segment index boundaries
     seg_offset = 0
     metas: list[NoteChunkMeta] = []
-    for index, (chunk_segs, draft) in enumerate(zip(chunk_segment_lists, chunk_drafts), start=1):
+    for index, result in enumerate(results, start=1):
+        chunk_segs, draft = result.segments, result.draft
         chunk_id = f"chunk_{index:03d}"
         meta = NoteChunkMeta(
             id=chunk_id,
             index=index,
-            total=len(chunk_segment_lists),
-            label=f"Chunk {index}/{len(chunk_segment_lists)}",
+            total=len(results),
+            label=f"Chunk {index}/{len(results)}",
             start_time=chunk_segs[0].start if chunk_segs else 0,
             end_time=chunk_segs[-1].end if chunk_segs else 0,
             segment_start=seg_offset,
             segment_end=seg_offset + len(chunk_segs) - 1,
-            status="skipped" if "was skipped" in (draft.summary or "") else "succeeded",
+            status=result.status,
             title=(draft.title or "").strip(),
         )
         metas.append(meta)
@@ -130,8 +130,10 @@ def regenerate_chunk_and_reduce(
     if not meta:
         raise ValueError(f"Chunk '{chunk_id}' not found.")
 
-    # Re-split segments to get the same boundary, then pick the target chunk
-    chunk_lists = chunk_segments(segments)
+    # Retry leaves can differ from the original split; use the saved boundaries.
+    if any(not (0 <= item.segment_start <= item.segment_end < len(segments)) for item in index.chunks):
+        raise ValueError("Note chunk boundaries do not match the transcript.")
+    chunk_lists = [segments[item.segment_start:item.segment_end + 1] for item in index.chunks]
     target_chunk = chunk_lists[meta.index - 1]
     adjacent_context = _build_adjacent_transcript_context(chunk_lists, meta.index - 1)
 

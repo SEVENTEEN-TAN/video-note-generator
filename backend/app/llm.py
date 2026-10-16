@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
+from typing import Literal
 
 from openai import BadRequestError, OpenAI, OpenAIError
 
@@ -27,6 +29,13 @@ class LLMError(RuntimeError):
 
 class LLMRequestError(LLMError):
     """A provider or transport failure that transcript splitting cannot fix."""
+
+
+@dataclass
+class NoteChunkResult:
+    segments: list[TranscriptSegment]
+    draft: NoteDraft
+    status: Literal["succeeded", "skipped"] = "succeeded"
 
 
 def _is_content_policy_rejection(exc: BadRequestError) -> bool:
@@ -893,28 +902,10 @@ def generate_chunked_note_draft(
     system_prompt: str,
     debug_log: TaskDebugLog | None = None,
 ) -> NoteDraft:
-    chunk_token_budget = note_chunk_transcript_budget_tokens(config)
-    chunks = chunk_segments(segments, max_chars=chunk_token_budget * 4, max_tokens=chunk_token_budget)
-    chunk_drafts: list[NoteDraft] = []
-    for index, chunk in enumerate(chunks, start=1):
-        prior_context = _build_prior_context(chunk_drafts)
-        chunk_drafts.extend(
-            _transcribe_note_chunk_with_retry(
-                config=config,
-                duration=duration,
-                system_prompt=system_prompt,
-                chunk=chunk,
-                chunk_index=index,
-                chunk_count=len(chunks),
-                prior_context=prior_context,
-                debug_log=debug_log,
-            )
-        )
-    if debug_log:
-        reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt, debug_log=debug_log)
-    else:
-        reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt)
-    return anchor_note_draft_to_segments(reduced, segments, duration)
+    draft, _results = generate_chunked_note_draft_with_chunks(
+        config, duration, segments, system_prompt, debug_log=debug_log
+    )
+    return draft
 
 
 
@@ -924,14 +915,14 @@ def generate_chunked_note_draft_with_chunks(
     segments: list[TranscriptSegment],
     system_prompt: str,
     debug_log: TaskDebugLog | None = None,
-) -> tuple[NoteDraft, list[list[TranscriptSegment]], list[NoteDraft]]:
-    """Like generate_chunked_note_draft but also returns chunk segments and drafts."""
+) -> tuple[NoteDraft, list[NoteChunkResult]]:
+    """Return the final draft and every retry leaf with its source and status."""
     chunk_token_budget = note_chunk_transcript_budget_tokens(config)
     chunks = chunk_segments(segments, max_chars=chunk_token_budget * 4, max_tokens=chunk_token_budget)
-    chunk_drafts: list[NoteDraft] = []
+    results: list[NoteChunkResult] = []
     for index, chunk in enumerate(chunks, start=1):
-        prior_context = _build_prior_context(chunk_drafts)
-        chunk_drafts.extend(
+        prior_context = _build_prior_context([result.draft for result in results])
+        results.extend(
             _transcribe_note_chunk_with_retry(
                 config=config,
                 duration=duration,
@@ -943,11 +934,12 @@ def generate_chunked_note_draft_with_chunks(
                 debug_log=debug_log,
             )
         )
+    chunk_drafts = [result.draft for result in results]
     if debug_log:
         reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt, debug_log=debug_log)
     else:
         reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt)
-    return anchor_note_draft_to_segments(reduced, segments, duration), chunks, chunk_drafts
+    return anchor_note_draft_to_segments(reduced, segments, duration), results
 
 
 def _build_prior_context(completed_drafts: list[NoteDraft]) -> str:
@@ -992,7 +984,7 @@ def _transcribe_note_chunk_with_retry(
     prior_context: str = "",
     debug_log: TaskDebugLog | None = None,
     debug_suffix: str = "",
-) -> list[NoteDraft]:
+) -> list[NoteChunkResult]:
     """Transcribe one chunk; on failure, binary-split and retry each half.
 
     Content moderation rejections are often triggered by a few sentences.
@@ -1018,13 +1010,16 @@ def _transcribe_note_chunk_with_retry(
             prior_context=prior_context,
         )
         return [
-            call_note_model(
-                config,
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": chunk_prompt},
-                ],
-                **kwargs,
+            NoteChunkResult(
+                segments=chunk,
+                draft=call_note_model(
+                    config,
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": chunk_prompt},
+                    ],
+                    **kwargs,
+                ),
             )
         ]
     except LLMRequestError:
@@ -1042,7 +1037,7 @@ def _transcribe_note_chunk_with_retry(
             midpoint = len(chunk) // 2
             left = chunk[:midpoint]
             right = chunk[midpoint:]
-            results: list[NoteDraft] = []
+            results: list[NoteChunkResult] = []
             left_results = _transcribe_note_chunk_with_retry(
                 config=config,
                 duration=duration,
@@ -1056,7 +1051,7 @@ def _transcribe_note_chunk_with_retry(
             )
             results.extend(left_results)
             right_prior_context = "\n".join(
-                item for item in (prior_context, _build_prior_context(left_results)) if item
+                item for item in (prior_context, _build_prior_context([result.draft for result in left_results])) if item
             )
             results.extend(
                 _transcribe_note_chunk_with_retry(
@@ -1082,12 +1077,16 @@ def _transcribe_note_chunk_with_retry(
                 error=str(exc),
             )
         return [
-            fallback_note_draft_from_chunk(
-                chunk_index,
-                chunk_count,
-                chunk,
-                config.note_language.value,
-                failure_reason=str(exc),
+            NoteChunkResult(
+                segments=chunk,
+                draft=fallback_note_draft_from_chunk(
+                    chunk_index,
+                    chunk_count,
+                    chunk,
+                    config.note_language.value,
+                    failure_reason=str(exc),
+                ),
+                status="skipped",
             )
         ]
 

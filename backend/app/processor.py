@@ -799,13 +799,13 @@ def continue_job_to_notes(
             "You must write only from the transcript. Do not invent facts. "
             "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
         )
-        draft, chunk_segs, chunk_drafts = generate_chunked_note_draft_with_chunks(
+        draft, chunk_results = generate_chunked_note_draft_with_chunks(
             config, duration, segments, system_prompt, debug_log=debug_log
         )
         if _stop_if_cancelled(job_id, store):
             return
-        save_note_chunks(job_dir, segments, chunk_segs, chunk_drafts)
-        debug_log.event("save_note_chunks", "succeeded", chunk_count=len(chunk_segs))
+        save_note_chunks(job_dir, segments, chunk_results)
+        debug_log.event("save_note_chunks", "succeeded", chunk_count=len(chunk_results))
         debug_log.event(
             "generate_note_draft",
             "succeeded",
