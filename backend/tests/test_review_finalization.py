@@ -156,6 +156,39 @@ def test_finalize_reviewed_note_uses_human_review_draft_body(tmp_path) -> None:
     )
 
 
+def test_finalize_reviewed_note_preserves_global_sections_after_edited_chapters(tmp_path) -> None:
+    seed_review_job(tmp_path)
+    (tmp_path / "transcript.json").write_text(
+        '{"segments":[{"start":0,"end":60,"text":"Intro detail."},'
+        '{"start":60,"end":120,"text":"Advanced detail."}]}',
+        encoding="utf-8",
+    )
+    global_sections = (
+        "\n\n## Key takeaways\n\nKeep the central result.\n\n"
+        "## Action items\n\n- [ ] Review the example.\n\n"
+        "## Appendix\n\n[Source subtitles](subtitles.md)\n"
+    )
+    note_path = tmp_path / "note.md"
+    note_path.write_text(note_path.read_text(encoding="utf-8-sig") + global_sections, encoding="utf-8-sig")
+    draft = build_review_draft(tmp_path)
+    update_review_draft_paragraph(
+        tmp_path,
+        draft.paragraphs[-1].id,
+        body="Human approved advanced detail.",
+        selected_frame_ids=["chapter_002_candidate_001"],
+        status="approved",
+    )
+    mark_note_review_pending(tmp_path)
+
+    finalize_reviewed_note(tmp_path)
+    complete_review_finalization(tmp_path)
+
+    final_note = note_path.read_text(encoding="utf-8-sig")
+    assert "Human approved advanced detail." in final_note
+    assert "Advanced detail." not in final_note
+    assert global_sections.strip() in final_note
+
+
 def test_finalize_reviewed_note_resumes_after_note_commit_is_interrupted(tmp_path, monkeypatch) -> None:
     seed_review_job(tmp_path)
     mark_note_review_pending(tmp_path)

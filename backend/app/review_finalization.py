@@ -289,6 +289,8 @@ def _render_note_with_review_draft(
             skipping_old_body = False
             rendered.append(line)
             continue
+        if line.startswith(("# ", "## ")):
+            skipping_old_body = False
         if current_chapter >= 0 and current_chapter in paragraphs_by_chapter:
             paragraph = paragraphs_by_chapter[current_chapter]
             if _is_existing_frame_line(line):
