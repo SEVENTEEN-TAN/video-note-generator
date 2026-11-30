@@ -218,6 +218,7 @@ export function App() {
     isFrameReviewOpen,
     openFrameReview,
     openManualReview: handleManualReview,
+    recheckQualityReport,
     resetReviewWorkflow,
     reviewDraftSavingId,
     saveReviewParagraph: handleSaveReviewParagraph
@@ -475,6 +476,7 @@ export function App() {
               isSwitchingVersion,
               onFinalize: () => void handleFinalizeJob(),
               onManualReview: () => void handleManualReview(),
+              onRefreshQuality: recheckQualityReport,
               onRegenerate: () => void handleRegenerateNote(),
               onRegenerateChunk: (chunkId) => void handleRegenerateNoteChunk(chunkId),
               onVersionChange: handleNoteVersionChange,

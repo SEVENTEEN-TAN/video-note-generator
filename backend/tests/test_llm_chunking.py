@@ -166,6 +166,30 @@ def test_transcript_prompts_expose_stable_segment_ids() -> None:
     assert "Segment IDs are authoritative" in prompt
 
 
+def test_note_prompts_keep_chapter_evidence_and_technical_corrections_distinct() -> None:
+    segments = [TranscriptSegment(start=1.0, end=4.0, text="Technical demonstration.")]
+    config = JobConfig(
+        transcription_mode=TranscriptionMode.local_faster_whisper,
+        note_api_key="note-key",
+        note_language=NoteLanguage.en,
+        original_filename="lesson.mp4",
+    )
+    partials = [NoteDraft(title="Chunk", summary="Technical demonstration.")]
+    prompts = (
+        build_transcript_prompt("lesson.mp4", 5.0, "en", 3, segments),
+        build_chunk_prompt("lesson.mp4", 5.0, "en", 3, 1, 2, segments),
+        build_reduce_prompt(config, 5.0, partials),
+    )
+
+    for prompt in prompts:
+        assert "Keep quote_times fully inside" in prompt
+        assert "Omit unsupported references" in prompt
+    assert "label the correction" in llm.NOTE_SYSTEM_PROMPT
+    assert "as a supplement" in llm.NOTE_SYSTEM_PROMPT
+    assert "Merge only adjacent chapters" in prompts[-1]
+    assert "distinct from source claims" in prompts[-1]
+
+
 def test_segment_ids_disambiguate_equal_timestamps_with_different_text() -> None:
     first = TranscriptSegment(start=1.25, end=3.5, text="First interpretation.")
     second = TranscriptSegment(start=1.25, end=3.5, text="Second interpretation.")

@@ -15,7 +15,7 @@ from .frame_selection import select_key_frame_moments
 from .llm import generate_note_draft
 from .markdown import render_note_markdown
 from .models import NoteDraft, NoteGenerationConfig, NoteStyle, NoteVersion, NoteVersionIndex
-from .note_evidence import EVIDENCE_FILENAME, build_note_evidence_index
+from .note_evidence import EVIDENCE_FILENAME, build_note_evidence_index, load_note_transcript, reconcile_note_replay
 from .operation_leases import assert_current_operation_lease
 from .subtitles import transcript_segments_from_payload
 from .task_debug_log import TaskDebugLog
@@ -353,9 +353,11 @@ def create_note_version_from_draft(
     frames_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        version_draft = draft.model_copy(deep=True)
+        transcript = load_note_transcript(job_dir)
+        version_draft = reconcile_note_replay(draft, transcript.segments, duration).model_copy(deep=True)
         version_draft.visual_anchors = [
-            moment.model_copy(update={"frame_path": None}) for moment in draft.key_moments
+            moment.model_copy(update={"frame_path": None})
+            for moment in (version_draft.visual_anchors or version_draft.key_moments)
         ]
         selected_moments = (
             select_key_frame_moments(version_draft, duration, config.frame_limit)
@@ -390,7 +392,7 @@ def create_note_version_from_draft(
             version_draft.model_dump_json(indent=2),
             encoding="utf-8",
         )
-        evidence = build_note_evidence_index(job_dir, version_draft)
+        evidence = build_note_evidence_index(job_dir, version_draft, transcript=transcript)
         atomic_write_text(
             temporary_dir / EVIDENCE_FILENAME,
             evidence.model_dump_json(indent=2),

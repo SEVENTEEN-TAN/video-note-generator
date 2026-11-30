@@ -99,7 +99,12 @@ MAX_PRIOR_CONTEXT_CHARS = 4_000
 MAX_PRIOR_CONTEXT_TITLE_CHARS = 120
 NOTE_SYSTEM_PROMPT = (
     "You are a professional video content editor, course note writer, and knowledge management expert. "
-    "You must write only from the transcript. Do not invent facts. "
+    "Ground course claims in the provided evidence. For technical topics, preserve the meaning of formulas, "
+    "including signs, units, and conditions. Check formulas against the stated definitions and objectives. "
+    "If you can demonstrate a source error, label the correction and explain it briefly in the chapter detail. "
+    "Preserve the actual implementation steps, and say when the lesson only outlines them. "
+    "Label any essential, confidently known clarification as a supplement in the note language. "
+    "Never present corrections, supplements, or missing code as content taught in the lesson. "
     "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
 )
 NOTE_MODEL_TIMEOUT_SECONDS = 180.0
@@ -175,13 +180,15 @@ TIMESTAMP_FIELD_INSTRUCTION = (
     "JSON timestamp fields start_time, end_time, and time must be numeric seconds from video start, "
     'for example 9419.0, not "02:36:59". Use display ranges like "00:00:03 - 00:00:08" only in quote_times. '
     "Copy start_segment_id, end_segment_id, and segment_id exactly from the transcript segment labels. "
-    "Segment IDs are authoritative; timestamps are compatibility hints."
+    "Segment IDs are authoritative; timestamps are compatibility hints. "
+    "Anchor each chapter to the span that actually teaches its topic. Keep quote_times fully inside that "
+    "chapter's span and choose ranges that directly support its teaching points. Omit unsupported references."
 )
 
 
 VISUAL_ANCHOR_INSTRUCTION = (
     "Tie each key moment to a specific point in its chapter. "
-    "Prefer subtitle cues where a formula, diagram, code step, or result is being shown or explained. "
+    "Prefer subtitle cues where a formula, diagram, completed code step, or result is being shown or explained. "
     "Use the segment closest to that cue and name the learning point in the reason. "
     "The transcript alone cannot verify the screen, so do not claim that a screenshot contains particular details. "
     "Leave chapters without useful visual cues unillustrated. Return an empty key_moments list if none qualify."
@@ -250,7 +257,7 @@ Maximum candidate visual cues: {max(3, frame_limit)}
 Transcript with timestamps:
 {chr(10).join(transcript_lines)}
 
-Create a professional video note. Use only facts from the transcript. Preserve useful timestamps.
+Create a professional video note grounded in the transcript.
 {VISUAL_ANCHOR_INSTRUCTION}
 Also estimate a sensible recommended_frame_count between 1 and {frame_limit}.
 Prefer fewer high-signal frames over repetitive frames.
@@ -1395,9 +1402,8 @@ Target note language: {note_language}
 {adjacent_context_block}
 
 Create professional notes for only this transcript chunk, following the requested level of detail.
-Use absolute timestamps exactly as shown. Do not invent facts from other chunks.
 Do not repeat content already covered in prior context. Build on it instead.
-Use adjacent context only to keep continuity with the previous and next chunk; rewrite only this transcript chunk.
+Use adjacent context only to keep continuity. Base chapter boundaries, quotes, and visual cues on this chunk.
 Choose at most {per_chunk_moments} key moments.
 {VISUAL_ANCHOR_INSTRUCTION}
 {TIMESTAMP_FIELD_INSTRUCTION}
@@ -1429,8 +1435,10 @@ Target note language: {config.note_language.value}
 Maximum final key moments: {config.frame_limit}
 
 The full transcript was processed in chunks to avoid wasting tokens. Merge these partial notes into one coherent final video note.
-Keep chapter timestamps absolute. Remove duplicate points. Keep the strongest key moments only.
-Cover the beginning, middle, and end. Preserve source-supported definitions, steps, units, and conclusions from every partial.
+Remove duplicate points. Merge only adjacent chapters that teach the same topic. Keep their teaching span,
+quotes, and visual cues together and preserve only the strongest cues.
+Cover the beginning, middle, and end. Preserve technical details and keep any labeled corrections or supplements
+distinct from source claims.
 {TIMESTAMP_FIELD_INSTRUCTION}
 
 Partial notes JSON:

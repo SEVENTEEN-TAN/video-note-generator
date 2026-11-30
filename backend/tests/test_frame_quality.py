@@ -1,6 +1,28 @@
 from __future__ import annotations
 
-from backend.app.frame_quality import analyze_grayscale_pixels
+from backend.app.frame_quality import analyze_frame_candidate, analyze_grayscale_pixels
+
+
+def test_analyze_candidate_uses_one_decode_for_hash_and_quality(tmp_path, monkeypatch) -> None:
+    image = tmp_path / "lecture.jpg"
+    image.write_bytes(b"\xff\xd8\xff")
+    calls = []
+    quality_pixels = bytes([248] * (96 * 54))
+
+    def decode(path, filters):
+        calls.append((path, filters))
+        return b"".join(
+            bytes([0, 0, 0, 0, 255, 255, 255, 255]) + quality_pixels[row * 96 : (row + 1) * 96]
+            for row in range(54)
+        )
+
+    monkeypatch.setattr("backend.app.frame_quality._decode_grayscale_frame", decode)
+
+    image_hash, quality = analyze_frame_candidate(image)
+
+    assert len(calls) == 1
+    assert image_hash == "0f0f0f0f0f0f0f0f"
+    assert quality == analyze_grayscale_pixels(quality_pixels, 96, 54)
 
 
 def test_black_frame_is_flagged_and_receives_low_score() -> None:
@@ -51,3 +73,30 @@ def test_white_slide_with_visible_content_is_not_a_blank_frame() -> None:
     assert quality.bright_ratio is not None and quality.bright_ratio > 0.90
     assert "white_frame" not in quality.risk_flags
     assert "overexposed" not in quality.risk_flags
+
+
+def test_bright_or_dark_background_with_text_keeps_local_detail() -> None:
+    width, height = 96, 54
+    for background, foreground in ((250, 180), (15, 85)):
+        pixels = bytes(
+            foreground if 12 <= row < 44 and row % 7 < 2 and 10 <= column < 83 and column % 6 < 3
+            else background
+            for row in range(height)
+            for column in range(width)
+        )
+
+        quality = analyze_grayscale_pixels(pixels, width, height)
+
+        assert quality.contrast is not None and quality.contrast < 0.10
+        assert not quality.risk_flags
+
+
+def test_bright_blank_slide_with_one_cursor_still_flags_white_frame() -> None:
+    width, height = 96, 54
+    pixels = bytearray([255] * (width * height))
+    pixels[20 * width + 20] = 0
+
+    quality = analyze_grayscale_pixels(bytes(pixels), width, height)
+
+    assert "white_frame" in quality.risk_flags
+    assert quality.score == 0

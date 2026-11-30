@@ -6,16 +6,14 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable
 from uuid import uuid4
 
 from .atomic_io import atomic_replace_directory, atomic_write_json, atomic_write_text
-from .ffmpeg_tools import extract_frame, extract_frames, require_ffmpeg
-from .frame_quality import analyze_frame_visual_quality
+from .ffmpeg_tools import extract_frame, extract_frames
+from .frame_quality import analyze_frame_candidate
 from .frame_stability import (
     FrameStabilityRequest,
     FrameStabilitySelection,
@@ -35,6 +33,9 @@ HEADING_PATTERN = re.compile(r"^###\s+(.+?)\s*$")
 HASH_DUPLICATE_DISTANCE = 6
 NEAR_DUPLICATE_WINDOW_SECONDS = 60
 HASH_BITS = 64
+VISUAL_COMPARISON = re.compile(r"(?:原图|效果|结果|对比|准确率|噪声|重[构建]|还原|图表|曲线|result|output|comparison)", re.IGNORECASE)
+VISUAL_REFERENCE = re.compile(r"(?:这[张幅]图|第[一二三四两1234][行列]|(?:中间|上面|下面|最后)(?:这?一)?[行列]|左右两边|图中|显示|展示|show|plot)", re.IGNORECASE)
+CODE_DEMONSTRATION = re.compile(r"(?:加[一两]行|这[一几]?行代码|这里.{0,8}(?:改成|替换)|add a line|replace this line)", re.IGNORECASE)
 UNSUITABLE_DEFAULT_FRAME_FLAGS = {
     "black_frame", "white_frame", "transition_frame", "outside_chapter", "anchor_mismatch",
 }
@@ -52,6 +53,7 @@ class CandidateChapter:
     end_time: float
     key_times: list[tuple[float, str]]
     note_excerpt: str = ""
+    quote_ranges: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class CandidateSeed:
     time: float
     reason: str
     source: str
+    relevance: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -101,8 +104,9 @@ def build_frame_candidate_index(
     candidates: list[FrameCandidate] = []
     temporary_root.mkdir(parents=True)
     try:
-        prior_hashes: list[tuple[str, str, float, str]] = []
+        prior_frames: list[tuple[FrameCandidate, str]] = []
         content_hashes: dict[str, str] = {}
+        relevance: dict[str, float] = {}
         reusable_note_frames = _reusable_note_frames(job_dir, note_text, note_draft)
         plans = _candidate_plans(
             video_path,
@@ -111,6 +115,7 @@ def build_frame_candidate_index(
             candidates_per_chapter,
             is_cancelled,
             matched_only=matched_only,
+            transcript=transcript,
         )
         batched_times: dict[Path, float] = {}
         if is_cancelled is not None and "is_cancelled" in inspect.signature(extract_frame).parameters:
@@ -154,14 +159,12 @@ def build_frame_candidate_index(
                     duration,
                     is_cancelled,
                 )
-            hash_value = average_hash(output_path)
+            hash_value, visual_quality = analyze_frame_candidate(output_path)
             content_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
             content_hashes[plan.candidate_id] = content_hash
-            duplicate_of, similarity = _nearest_duplicate(hash_value, actual_time, content_hash, prior_hashes)
-            visual_quality = analyze_frame_visual_quality(output_path)
+            relevance[plan.candidate_id] = plan.seed.relevance
             risk_flags = list(visual_quality.risk_flags)
-            if duplicate_of:
-                risk_flags.append("duplicate_frame")
+            subtitle_excerpt = _subtitle_excerpt_around_time(transcript, actual_time)
             if plan.stability.available and plan.stability.transition_score >= 0.55:
                 risk_flags.append("transition_frame")
             if plan.chapter.end_time > plan.chapter.start_time and not (
@@ -170,38 +173,41 @@ def build_frame_candidate_index(
                 risk_flags.append("outside_chapter")
             if plan.seed.source == "note_key_moment" and abs(actual_time - plan.seed.time) > 1.1:
                 risk_flags.append("anchor_mismatch")
-            candidates.append(
-                FrameCandidate(
-                    id=plan.candidate_id,
-                    chapter_index=plan.chapter.index,
-                    time=actual_time,
-                    anchor_time=plan.seed.time,
-                    time_offset=round(actual_time - plan.seed.time, 3),
-                    path=rel_path,
-                    reason=plan.seed.reason,
-                    note_excerpt=plan.seed.reason,
-                    subtitle_excerpt=_subtitle_excerpt_around_time(transcript, actual_time),
-                    source=plan.seed.source,
-                    hash=hash_value,
-                    duplicate_of=duplicate_of,
-                    similarity=similarity,
-                    quality_score=visual_quality.score,
-                    brightness=visual_quality.brightness,
-                    contrast=visual_quality.contrast,
-                    sharpness=visual_quality.sharpness,
-                    dark_ratio=visual_quality.dark_ratio,
-                    bright_ratio=visual_quality.bright_ratio,
-                    stability_score=plan.stability.stability_score,
-                    transition_score=plan.stability.transition_score,
-                    scene_sample_count=plan.stability.sample_count,
-                    risk_flags=risk_flags,
-                    selected=False,
-                    rejected=False,
-                )
+            candidate = FrameCandidate(
+                id=plan.candidate_id,
+                chapter_index=plan.chapter.index,
+                time=actual_time,
+                anchor_time=plan.seed.time,
+                time_offset=round(actual_time - plan.seed.time, 3),
+                path=rel_path,
+                reason=plan.seed.reason,
+                note_excerpt=plan.seed.reason,
+                subtitle_excerpt=subtitle_excerpt,
+                source=plan.seed.source,
+                hash=hash_value,
+                similarity=0.0,
+                quality_score=visual_quality.score,
+                brightness=visual_quality.brightness,
+                contrast=visual_quality.contrast,
+                sharpness=visual_quality.sharpness,
+                dark_ratio=visual_quality.dark_ratio,
+                bright_ratio=visual_quality.bright_ratio,
+                stability_score=plan.stability.stability_score,
+                transition_score=plan.stability.transition_score,
+                scene_sample_count=plan.stability.sample_count,
+                risk_flags=risk_flags,
             )
-            prior_hashes.append((plan.candidate_id, hash_value, actual_time, content_hash))
+            duplicate_of, similarity = _nearest_duplicate(candidate, content_hash, prior_frames)
+            if duplicate_of:
+                candidate = candidate.model_copy(update={
+                    "duplicate_of": duplicate_of,
+                    "similarity": similarity,
+                    "risk_flags": [*risk_flags, "duplicate_frame"],
+                })
+            candidates.append(candidate)
+            prior_frames.append((candidate, content_hash))
         candidates = _select_default_candidates(
-            candidates, frame_limit, content_hashes, matched_only=matched_only,
+            candidates, frame_limit, content_hashes, matched_only=matched_only, relevance=relevance,
         )
         result = FrameCandidateIndex(
             candidates=candidates,
@@ -249,7 +255,7 @@ def _frame_candidate_cache_key(
 ) -> dict:
     stat = video_path.stat()
     return {
-        "version": 8,
+        "version": 9,
         "video_size": stat.st_size,
         "video_mtime_ns": stat.st_mtime_ns,
         "note_hash": hashlib.sha256(note_text.encode("utf-8")).hexdigest(),
@@ -272,15 +278,13 @@ def _candidate_plans(
     is_cancelled: Callable[[], bool] | None,
     *,
     matched_only: bool = False,
+    transcript: TranscriptPayload | None = None,
 ) -> list[CandidatePlan]:
     raw: list[tuple[CandidateChapter, int, str, Path, CandidateSeed]] = []
     stability_requests: list[FrameStabilityRequest] = []
     for chapter in chapters:
-        limit = candidates_per_chapter
-        if matched_only:
-            limit = min(limit, 2 if chapter.key_times else 1)
         for candidate_number, seed in enumerate(
-            _candidate_seeds(chapter, limit),
+            _candidate_seeds(chapter, candidates_per_chapter, transcript if matched_only else None),
             start=1,
         ):
             candidate_id = f"chapter_{chapter.index + 1:03d}_candidate_{candidate_number:03d}"
@@ -437,16 +441,6 @@ def reject_frame_candidate(job_dir: Path, candidate_id: str) -> FrameCandidateIn
     return new_index
 
 
-def average_hash(path: Path) -> str:
-    pixels = _read_grayscale_pixels(path)
-    if len(pixels) == HASH_BITS:
-        average = sum(pixels) / HASH_BITS
-        bits = "".join("1" if pixel >= average else "0" for pixel in pixels)
-        return f"{int(bits, 2):016x}"
-    data = path.read_bytes()
-    return hashlib.blake2b(data, digest_size=8).hexdigest() if data else ""
-
-
 def _candidate_chapters(
     note_text: str,
     note_draft: NoteDraft | None,
@@ -492,6 +486,11 @@ def _candidate_chapters_from_draft(
                 end_time=end_time,
                 key_times=key_times,
                 note_excerpt=note_excerpt,
+                    quote_ranges=tuple(
+                        (_hhmmss_to_seconds(match[1]), _hhmmss_to_seconds(match[2]))
+                        for quote in chapter.quote_times
+                        if (match := TIME_RANGE_PATTERN.fullmatch(quote.strip()))
+                    ),
             )
         )
     return chapters
@@ -559,11 +558,29 @@ def _note_excerpt_from_lines(lines: list[str]) -> str:
     return " ".join(excerpt)[:260]
 
 
-def _candidate_seeds(chapter: CandidateChapter, limit: int) -> list[CandidateSeed]:
+def _candidate_seeds(
+    chapter: CandidateChapter, limit: int, transcript: TranscriptPayload | None = None,
+) -> list[CandidateSeed]:
+    if limit <= 0:
+        return []
     seeds: list[CandidateSeed] = [
-        CandidateSeed(time=time, reason=reason or f"Key frame: {chapter.title}", source="note_key_moment")
+        CandidateSeed(
+            time=time, reason=reason or f"Key frame: {chapter.title}", source="note_key_moment",
+            relevance=_title_match(chapter.title, reason) if transcript is not None else 0.0,
+        )
         for time, reason in chapter.key_times
     ]
+    if transcript is not None:
+        seeds.extend(_quote_frame_seeds(chapter, transcript))
+        seeds.sort(key=lambda seed: seed.relevance, reverse=True)
+        limit = min(limit, 2 if seeds else 1)
+        ranked: list[CandidateSeed] = []
+        for seed in seeds:
+            if not any(abs(seed.time - existing.time) < 3.0 for existing in ranked):
+                ranked.append(seed)
+            if len(ranked) >= limit:
+                break
+        seeds = ranked
     if chapter.end_time > chapter.start_time:
         span = chapter.end_time - chapter.start_time
         fallback_times = [
@@ -592,6 +609,40 @@ def _candidate_seeds(chapter: CandidateChapter, limit: int) -> list[CandidateSee
         if len(unique) >= limit:
             break
     return unique
+
+
+def _title_match(title: str, reason: str) -> float:
+    compact = re.sub(r"[\W_]", "", reason.casefold())
+    words = re.findall(r"[a-z][a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", title.casefold())
+    return 0.03 * min(4, sum(re.sub(r"_", "", word) in compact for word in words))
+
+
+def _quote_frame_seeds(chapter: CandidateChapter, transcript: TranscriptPayload) -> list[CandidateSeed]:
+    seeds: list[CandidateSeed] = []
+    code_names = re.findall(r"(?<![a-z0-9_])[a-z][a-z0-9]*_[a-z0-9_]+", chapter.note_excerpt.casefold())
+    chapter_apis = re.findall(r"(?<![A-Za-z])(?:[A-Z][a-z0-9]+){2,}(?![A-Za-z])", chapter.title)
+    for start, end in chapter.quote_ranges:
+        if not chapter.start_time <= start < end <= chapter.end_time + 1:
+            continue
+        text = _subtitle_excerpt_for_range(transcript, max(chapter.start_time, start - 4), end + 4)
+        compact_text = re.sub(r"[\W_]", "", text.casefold())
+        mentioned_api = next((name for name in chapter_apis if name.casefold() in compact_text), None)
+        progress = (start - chapter.start_time) / max(1.0, chapter.end_time - chapter.start_time)
+        if VISUAL_COMPARISON.search(text) and VISUAL_REFERENCE.search(text):
+            reason, relevance = "实验结果对照", 0.48
+        elif CODE_DEMONSTRATION.search(text):
+            reason, relevance = "代码改动位置", 0.20
+        elif mentioned_api:
+            reason, relevance = f"{mentioned_api} 代码讲解", 0.09 + 0.08 * progress
+        elif not chapter.key_times and any(name.replace("_", "") in compact_text for name in code_names):
+            reason, relevance = "代码讲解", 0.10 + 0.08 * progress
+        else:
+            continue
+        seeds.append(CandidateSeed(
+            time=min(chapter.end_time, end + 1.5), reason=reason,
+            source="note_key_moment", relevance=relevance,
+        ))
+    return seeds
 
 
 def _chapter_contexts(
@@ -754,7 +805,7 @@ def _subtitle_excerpt_around_time(transcript: TranscriptPayload, timestamp: floa
 
 def _find_time_range(lines: list[str], duration: float | None) -> tuple[float, float]:
     for line in lines[:8]:
-        match = TIME_RANGE_PATTERN.search(line)
+        match = TIME_RANGE_PATTERN.fullmatch(line.strip())
         if match:
             return _hhmmss_to_seconds(match.group(1)), _hhmmss_to_seconds(match.group(2))
     return 0.0, float(duration or 0)
@@ -775,66 +826,101 @@ def _hhmmss_to_seconds(value: str) -> float:
 
 
 def _nearest_duplicate(
-    hash_value: str,
-    timestamp: float,
+    candidate: FrameCandidate,
     content_hash: str,
-    prior_hashes: list[tuple[str, str, float, str]],
+    prior_frames: list[tuple[FrameCandidate, str]],
 ) -> tuple[str | None, float]:
-    for candidate_id, prior_hash, prior_time, prior_content_hash in prior_hashes:
+    for prior, prior_content_hash in prior_frames:
         if content_hash and content_hash == prior_content_hash:
-            return candidate_id, 1.0
-        if abs(timestamp - prior_time) > NEAR_DUPLICATE_WINDOW_SECONDS:
-            continue
-        distance = _hamming_distance(hash_value, prior_hash) if hash_value and prior_hash else HASH_BITS
-        if distance <= HASH_DUPLICATE_DISTANCE:
-            return candidate_id, round(1.0 - (distance / HASH_BITS), 2)
+            return prior.id, 1.0
+        distance = _hamming_distance(candidate.hash, prior.hash)
+        if abs(candidate.time - prior.time) <= NEAR_DUPLICATE_WINDOW_SECONDS:
+            if distance <= HASH_DUPLICATE_DISTANCE:
+                return prior.id, round(1.0 - (distance / HASH_BITS), 2)
+        elif distance == 0 and _same_slide_layout(candidate, prior):
+            return prior.id, 1.0
     return None, 0.0
+
+
+def _same_slide_layout(left: FrameCandidate, right: FrameCandidate) -> bool:
+    # A distant editor frame can share a coarse hash while showing entirely different code.
+    return (
+        left.bright_ratio is not None and right.bright_ratio is not None
+        and min(left.bright_ratio, right.bright_ratio) >= 0.50
+        and abs(left.bright_ratio - right.bright_ratio) <= 0.08
+        and left.contrast is not None and right.contrast is not None
+        and abs(left.contrast - right.contrast) <= 0.03
+    )
 
 
 def _select_default_candidates(
     candidates: list[FrameCandidate], frame_limit: int, content_hashes: dict[str, str] | None = None,
-    *, matched_only: bool = False,
+    *, matched_only: bool = False, relevance: dict[str, float] | None = None,
 ) -> list[FrameCandidate]:
     selected_ids: set[str] = set()
     selected_chapters: set[int] = set()
-    selected_hashes: list[tuple[str, str, float, str]] = []
+    selected_frames: list[tuple[FrameCandidate, str]] = []
     fingerprints = content_hashes or {}
-    for candidate in sorted(candidates, key=_candidate_selection_rank, reverse=True):
+    relevance = relevance or {}
+    by_id = {candidate.id: candidate for candidate in candidates}
+
+    def rank(candidate: FrameCandidate) -> tuple[bool, float]:
+        prior = by_id.get(candidate.duplicate_of or "")
+        return (
+            prior is None or prior.chapter_index != candidate.chapter_index,
+            _candidate_selection_rank(candidate) + relevance.get(candidate.id, 0.0),
+        )
+
+    for candidate in sorted(candidates, key=rank, reverse=True):
         if len(selected_ids) >= frame_limit:
             break
-        if candidate.chapter_index in selected_chapters or UNSUITABLE_DEFAULT_FRAME_FLAGS.intersection(candidate.risk_flags):
+        if (
+            candidate.rejected or candidate.chapter_index in selected_chapters
+            or UNSUITABLE_DEFAULT_FRAME_FLAGS.intersection(candidate.risk_flags)
+        ):
             continue
         if matched_only and candidate.source != "note_key_moment":
             continue
-        visual_hash = candidate.hash if re.fullmatch(r"[0-9a-f]{16}", candidate.hash) else ""
         content_hash = fingerprints.get(candidate.id, "")
-        duplicate_id, _similarity = _nearest_duplicate(visual_hash, candidate.time, content_hash, selected_hashes)
+        duplicate_id, _similarity = _nearest_duplicate(candidate, content_hash, selected_frames)
         if duplicate_id:
             continue
-        selected_hashes.append((candidate.id, visual_hash, candidate.time, content_hash))
+        selected_frames.append((candidate, content_hash))
         selected_ids.add(candidate.id)
         selected_chapters.add(candidate.chapter_index)
-    return [
-        candidate.model_copy(update={"selected": candidate.id in selected_ids})
-        for candidate in candidates
-    ]
+    result: list[FrameCandidate] = []
+    for candidate in candidates:
+        selected = candidate.id in selected_ids
+        updates: dict = {"selected": selected}
+        if selected and candidate.duplicate_of:
+            updates.update(
+                duplicate_of=None, similarity=0.0,
+                risk_flags=[flag for flag in candidate.risk_flags if flag != "duplicate_frame"],
+            )
+        elif not selected and not candidate.duplicate_of:
+            duplicate_id, similarity = _nearest_duplicate(candidate, fingerprints.get(candidate.id, ""), selected_frames)
+            if duplicate_id:
+                updates.update(
+                    duplicate_of=duplicate_id, similarity=similarity,
+                    risk_flags=[*candidate.risk_flags, "duplicate_frame"],
+                )
+        result.append(candidate.model_copy(update=updates))
+    return result
 
 
-def _candidate_selection_rank(candidate: FrameCandidate) -> tuple[float, float]:
-    duplicate_penalty = 1.0 if candidate.duplicate_of else 0.0
+def _candidate_selection_rank(candidate: FrameCandidate) -> float:
     source_bonus = 0.12 if candidate.source == "note_key_moment" else 0.0
     combined_quality = (
         candidate.quality_score * 0.7
         + candidate.stability_score * 0.3
         - candidate.transition_score * 0.2
     )
-    return (
-        -duplicate_penalty,
-        combined_quality + source_bonus,
-    )
+    return combined_quality + source_bonus
 
 
 def _hamming_distance(left: str, right: str) -> int:
+    if not all(re.fullmatch(r"[0-9a-f]{16}", value) for value in (left, right)):
+        return HASH_BITS
     if left == right:
         return 0
     try:
@@ -855,32 +941,3 @@ def _require_candidate(index: FrameCandidateIndex, candidate_id: str) -> FrameCa
         if candidate.id == candidate_id:
             return candidate
     raise FileNotFoundError(f"Frame candidate not found: {candidate_id}")
-
-
-def _read_grayscale_pixels(path: Path) -> bytes:
-    ffmpeg_path = require_ffmpeg()
-    command = [
-        ffmpeg_path,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(path),
-        "-vf",
-        "scale=8:8,format=gray",
-        "-frames:v",
-        "1",
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ]
-    kwargs: dict[str, object] = {"capture_output": True}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    try:
-        completed = subprocess.run(command, **kwargs)
-    except OSError:
-        return b""
-    if completed.returncode != 0:
-        return b""
-    return completed.stdout[:HASH_BITS]

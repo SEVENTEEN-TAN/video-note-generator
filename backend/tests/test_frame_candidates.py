@@ -84,7 +84,6 @@ def test_frame_candidate_uses_stable_time_near_semantic_anchor(tmp_path, monkeyp
 
     monkeypatch.setattr("backend.app.frame_candidates.select_stable_frame_times", fake_stability)
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=1)
 
@@ -198,7 +197,6 @@ def test_frame_candidates_prefer_structured_draft_over_markdown_shape(tmp_path, 
         return timestamp
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=1)
 
@@ -231,11 +229,10 @@ def test_build_frame_candidate_index_selects_non_duplicate_defaults(tmp_path, mo
     ]
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda _path: hashes.pop(0))
     qualities = iter([0.3, 0.9, 0.8, 0.2, 0.95, 0.7])
     monkeypatch.setattr(
-        "backend.app.frame_candidates.analyze_frame_visual_quality",
-        lambda _path: FrameVisualQuality(
+        "backend.app.frame_candidates.analyze_frame_candidate",
+        lambda _path: (hashes.pop(0), FrameVisualQuality(
             available=True,
             score=next(qualities),
             brightness=0.5,
@@ -244,7 +241,7 @@ def test_build_frame_candidate_index_selects_non_duplicate_defaults(tmp_path, mo
             dark_ratio=0,
             bright_ratio=0,
             risk_flags=(),
-        ),
+        )),
     )
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=3)
@@ -278,8 +275,7 @@ def test_frame_candidate_default_selection_avoids_severe_visual_risk(tmp_path, m
         ]
     )
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
-    monkeypatch.setattr("backend.app.frame_candidates.analyze_frame_visual_quality", lambda _path: next(qualities))
+    monkeypatch.setattr("backend.app.frame_candidates.analyze_frame_candidate", lambda path: (path.name, next(qualities)))
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=2)
 
@@ -336,7 +332,6 @@ def test_compatible_frame_candidate_build_reuses_saved_index(tmp_path, monkeypat
         return timestamp
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     first = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=2)
     first_count = len(extracted)
@@ -361,7 +356,6 @@ def test_frame_candidate_failure_leaves_no_partial_candidate_directory(tmp_path,
         return timestamp
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", failing_extract)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     with pytest.raises(RuntimeError, match="candidate failed"):
         build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=2)
@@ -387,7 +381,6 @@ def test_pipeline_frame_candidates_batch_uncached_times(tmp_path, monkeypatch) -
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", real_signature_extract)
     monkeypatch.setattr("backend.app.frame_candidates.extract_frames", fake_extract_frames)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     index = build_frame_candidate_index(
         tmp_path,
@@ -410,7 +403,6 @@ def test_frame_candidate_index_persists_and_mutations_update_choices(tmp_path, m
         return timestamp
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=2)
     write_frame_candidate_index(tmp_path, index)
@@ -445,7 +437,6 @@ def test_select_frame_candidate_respects_global_frame_limit(tmp_path, monkeypatc
         return timestamp
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=2)
     write_frame_candidate_index(tmp_path, index)
 
@@ -475,7 +466,6 @@ def test_build_frame_candidate_index_includes_chapter_context(tmp_path, monkeypa
         return timestamp
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=1)
 
@@ -506,7 +496,6 @@ def test_frame_candidate_includes_time_aligned_reference_text(tmp_path, monkeypa
         return 40.0
 
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     index = build_frame_candidate_index(tmp_path, video_path, duration=120, candidates_per_chapter=1)
 
@@ -586,7 +575,6 @@ def test_review_assets_prepare_generates_candidates_and_get_is_read_only(tmp_pat
     monkeypatch.setattr(main, "OUTPUTS_ROOT", outputs_root)
     monkeypatch.setattr(main, "store", JobStore(outputs_root))
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     client = TestClient(app)
     missing = client.get(f"/api/jobs/{job_id}/frame-candidates")
@@ -617,7 +605,6 @@ def test_frame_candidate_select_and_reject_endpoints_persist_choice(tmp_path, mo
     monkeypatch.setattr(main, "OUTPUTS_ROOT", outputs_root)
     monkeypatch.setattr(main, "store", JobStore(outputs_root))
     monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
-    monkeypatch.setattr("backend.app.frame_candidates.average_hash", lambda path: path.name)
 
     client = TestClient(app)
     first_payload = client.post(f"/api/jobs/{job_id}/review-assets/prepare").json()["frame_candidates"]
@@ -686,3 +673,58 @@ def test_structured_course_selects_only_candidates_close_to_visual_cues(tmp_path
     assert matched.chapter_index == 1
     assert "anchor_mismatch" in matched.risk_flags
     assert not any(frame.selected for frame in index.candidates)
+
+
+def test_structured_course_prefers_quoted_visual_result_to_generic_code(tmp_path, monkeypatch) -> None:
+    video_path = write_candidate_job(tmp_path)
+    write_structured_note_draft(tmp_path, NoteDraft(
+        title="Course",
+        chapters=[Chapter(
+            title="降噪自编码器 DAE", start_time=60, end_time=120,
+            quote_times=["00:00:05 - 00:00:08", "00:01:46 - 00:01:48"],
+        )],
+        visual_anchors=[
+            KeyMoment(time=70, reason="普通代码", chapter_index=0),
+            KeyMoment(time=80, reason="继续编辑", chapter_index=0),
+            KeyMoment(time=90, reason="DAE 加噪实现", chapter_index=0),
+        ],
+    ))
+    (tmp_path / "transcript.json").write_text(json.dumps({"segments": [
+        {"start": 5, "end": 8, "text": "第一行是别章的结果"},
+        {"start": 106, "end": 110, "text": "中间这一行是噪声，最下面是去噪结果"},
+    ]}), encoding="utf-8")
+
+    def fake_extract(_video_path, output_path, timestamp, _duration):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(str(timestamp).encode())
+        return timestamp
+
+    monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract)
+
+    index = build_frame_candidate_index(tmp_path, video_path, duration=120)
+
+    assert [frame.time for frame in index.candidates if frame.source == "note_key_moment"] == [109.5, 90.0]
+    selected = [frame for frame in index.candidates if frame.selected]
+    assert [frame.reason for frame in selected] == ["实验结果对照"]
+    assert "去噪结果" in selected[0].subtitle_excerpt
+
+
+def test_distant_matching_slide_layout_prefers_the_stronger_candidate() -> None:
+    from backend.app.frame_candidates import _select_default_candidates
+
+    slide = FrameCandidate(
+        id="intro", chapter_index=0, time=30, path="intro.jpg", reason="Overview",
+        source="note_key_moment", hash="bf3f43c3ffc1c3ff", similarity=0,
+        quality_score=0.65, bright_ratio=0.65, contrast=0.11,
+    )
+    annotated = slide.model_copy(update={
+        "id": "annotated", "chapter_index": 1, "time": 600, "quality_score": 0.85,
+        "duplicate_of": "intro", "risk_flags": ["duplicate_frame"],
+    })
+    editor = slide.model_copy(update={"id": "editor", "chapter_index": 2, "time": 900, "bright_ratio": 0.01})
+
+    candidates = _select_default_candidates([slide, annotated, editor], 3)
+
+    assert [frame.id for frame in candidates if frame.selected] == ["annotated", "editor"]
+    assert candidates[0].duplicate_of == "annotated"
+    assert "duplicate_frame" not in candidates[1].risk_flags

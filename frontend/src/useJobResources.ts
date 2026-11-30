@@ -58,8 +58,10 @@ export function useJobResources(job: JobState | null): JobResources {
   const canLoadChunks = job?.status === "succeeded" || job?.status === "awaiting_note_review";
   const canLoadReviewResources = job?.status === "succeeded" || job?.status === "awaiting_note_review";
   const activeJobIdRef = useRef(jobId);
+  const activeVersionIdRef = useRef(previewVersionId);
   const manualReviewControllerRef = useRef<AbortController | null>(null);
   activeJobIdRef.current = jobId;
+  activeVersionIdRef.current = previewVersionId;
 
   const resetJobResources = useCallback(() => {
     setNotePreview("");
@@ -162,9 +164,11 @@ export function useJobResources(job: JobState | null): JobResources {
       return;
     }
     const requestedJobId = jobId;
+    const isCurrentReview = () =>
+      activeJobIdRef.current === requestedJobId && activeVersionIdRef.current === previewVersionId;
     try {
       const assets = await prepareReviewAssets(requestedJobId, previewVersionId || undefined);
-      if (activeJobIdRef.current !== requestedJobId) {
+      if (!isCurrentReview()) {
         return;
       }
       setFrameCandidateIndex(assets.frame_candidates);
@@ -173,7 +177,7 @@ export function useJobResources(job: JobState | null): JobResources {
       setFrameCandidateError("");
       setQualityReportError("");
     } catch (error) {
-      if (activeJobIdRef.current !== requestedJobId || isAbortError(error)) {
+      if (!isCurrentReview() || isAbortError(error)) {
         return;
       }
       setQualityReport(null);

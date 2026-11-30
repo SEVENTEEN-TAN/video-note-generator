@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from .ffmpeg_tools import require_ffmpeg
 
 SAMPLE_WIDTH = 96
 SAMPLE_HEIGHT = 54
+HASH_WIDTH = 8
 DARK_PIXEL = 18
 BRIGHT_PIXEL = 238
 
@@ -27,22 +30,57 @@ class FrameVisualQuality:
     risk_flags: tuple[str, ...]
 
 
-def analyze_frame_visual_quality(path: Path) -> FrameVisualQuality:
+def _is_supported_image(path: Path) -> bool:
     try:
         with path.open("rb") as stream:
             header = stream.read(12)
     except OSError:
         header = b""
-    if not (
+    return (
         header.startswith(b"\xff\xd8\xff")
         or header.startswith(b"\x89PNG\r\n\x1a\n")
         or (header.startswith(b"RIFF") and header[8:12] == b"WEBP")
-    ):
+    )
+
+
+def analyze_frame_visual_quality(path: Path) -> FrameVisualQuality:
+    if not _is_supported_image(path):
         return _unavailable_quality()
     pixels = _read_grayscale_pixels(path, SAMPLE_WIDTH, SAMPLE_HEIGHT)
     if len(pixels) != SAMPLE_WIDTH * SAMPLE_HEIGHT:
         return _unavailable_quality()
     return analyze_grayscale_pixels(pixels, SAMPLE_WIDTH, SAMPLE_HEIGHT)
+
+
+def analyze_frame_candidate(path: Path) -> tuple[str, FrameVisualQuality]:
+    if not _is_supported_image(path):
+        return _average_hash(path, b""), _unavailable_quality()
+
+    width = HASH_WIDTH + SAMPLE_WIDTH
+    # Both samples need the original image. A single decode keeps both resizes identical.
+    filters = (
+        f"split[h][q];[h]scale={HASH_WIDTH}:{HASH_WIDTH},format=gray,pad={HASH_WIDTH}:{SAMPLE_HEIGHT}[hp];"
+        f"[q]scale={SAMPLE_WIDTH}:{SAMPLE_HEIGHT},format=gray[qs];[hp][qs]hstack"
+    )
+    pixels = _decode_grayscale_frame(path, filters)
+    if len(pixels) != width * SAMPLE_HEIGHT:
+        hash_pixels = _read_grayscale_pixels(path, HASH_WIDTH, HASH_WIDTH)
+        return _average_hash(path, hash_pixels), analyze_frame_visual_quality(path)
+
+    rows = [pixels[start : start + width] for start in range(0, len(pixels), width)]
+    hash_pixels = b"".join(row[:HASH_WIDTH] for row in rows[:HASH_WIDTH])
+    quality_pixels = b"".join(row[HASH_WIDTH:] for row in rows)
+    quality = analyze_grayscale_pixels(quality_pixels, SAMPLE_WIDTH, SAMPLE_HEIGHT)
+    return _average_hash(path, hash_pixels), quality
+
+
+def _average_hash(path: Path, pixels: bytes) -> str:
+    if len(pixels) == HASH_WIDTH * HASH_WIDTH:
+        average = sum(pixels) / len(pixels)
+        bits = "".join("1" if pixel >= average else "0" for pixel in pixels)
+        return f"{int(bits, 2):016x}"
+    data = path.read_bytes()
+    return hashlib.blake2b(data, digest_size=8).hexdigest() if data else ""
 
 
 def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVisualQuality:
@@ -51,25 +89,29 @@ def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVis
         raise ValueError("Grayscale sample dimensions do not match the pixel payload.")
 
     count = len(pixels)
-    mean = sum(pixels) / count
-    variance = sum((pixel - mean) ** 2 for pixel in pixels) / count
+    pixel_counts = Counter(pixels)
+    mean = sum(pixel * occurrences for pixel, occurrences in pixel_counts.items()) / count
+    variance = sum((pixel - mean) ** 2 * occurrences for pixel, occurrences in pixel_counts.items()) / count
     brightness = mean / 255.0
     contrast = math.sqrt(variance) / 255.0
-    dark_ratio = sum(pixel <= DARK_PIXEL for pixel in pixels) / count
-    bright_ratio = sum(pixel >= BRIGHT_PIXEL for pixel in pixels) / count
-    sharpness = _laplacian_energy(pixels, width, height)
+    dark_ratio = sum(occurrences for pixel, occurrences in pixel_counts.items() if pixel <= DARK_PIXEL) / count
+    bright_ratio = sum(occurrences for pixel, occurrences in pixel_counts.items() if pixel >= BRIGHT_PIXEL) / count
+    sharpness, detail_ratio = _laplacian_metrics(pixels, width, height)
 
     flags: list[str] = []
-    if contrast < 0.055 and (brightness <= 0.07 or dark_ratio >= 0.90):
-        flags.append("black_frame")
-    elif contrast < 0.10 and (brightness < 0.18 or dark_ratio >= 0.65):
-        flags.append("underexposed")
-    if contrast < 0.055 and (brightness >= 0.95 or bright_ratio >= 0.90):
-        flags.append("white_frame")
-    elif contrast < 0.10 and (brightness > 0.88 or bright_ratio >= 0.65):
-        flags.append("overexposed")
-    if contrast < 0.055:
-        flags.append("low_contrast")
+    # Sparse text and diagrams can be legible on an otherwise uniform background.
+    # Requiring edges across multiple pixels keeps a lone cursor or a border from masking a blank slide.
+    if detail_ratio < 0.05:
+        if contrast < 0.055 and (brightness <= 0.07 or dark_ratio >= 0.90):
+            flags.append("black_frame")
+        elif contrast < 0.10 and (brightness < 0.18 or dark_ratio >= 0.65):
+            flags.append("underexposed")
+        if contrast < 0.055 and (brightness >= 0.95 or bright_ratio >= 0.90):
+            flags.append("white_frame")
+        elif contrast < 0.10 and (brightness > 0.88 or bright_ratio >= 0.65):
+            flags.append("overexposed")
+        if contrast < 0.055:
+            flags.append("low_contrast")
     if sharpness < 0.075:
         flags.append("blurry_frame")
 
@@ -94,8 +136,9 @@ def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVis
     )
 
 
-def _laplacian_energy(pixels: bytes, width: int, height: int) -> float:
-    values: list[int] = []
+def _laplacian_metrics(pixels: bytes, width: int, height: int) -> tuple[float, float]:
+    energy = 0
+    detail_pixels = 0
     for row in range(1, height - 1):
         offset = row * width
         for column in range(1, width - 1):
@@ -107,11 +150,11 @@ def _laplacian_energy(pixels: bytes, width: int, height: int) -> float:
                 - pixels[index - width]
                 - pixels[index + width]
             )
-            values.append(laplacian)
-    if not values:
-        return 0.0
-    root_mean_square = math.sqrt(sum(value * value for value in values) / len(values))
-    return min(1.0, root_mean_square / 255.0)
+            energy += laplacian * laplacian
+            detail_pixels += abs(laplacian) >= 32
+    count = (width - 2) * (height - 2)
+    sharpness = min(1.0, math.sqrt(energy / count) / 255.0)
+    return sharpness, detail_pixels / count
 
 
 def _unavailable_quality() -> FrameVisualQuality:
@@ -128,6 +171,10 @@ def _unavailable_quality() -> FrameVisualQuality:
 
 
 def _read_grayscale_pixels(path: Path, width: int, height: int) -> bytes:
+    return _decode_grayscale_frame(path, f"scale={width}:{height},format=gray")[: width * height]
+
+
+def _decode_grayscale_frame(path: Path, filters: str) -> bytes:
     ffmpeg_path = require_ffmpeg()
     command = [
         ffmpeg_path,
@@ -137,7 +184,7 @@ def _read_grayscale_pixels(path: Path, width: int, height: int) -> bytes:
         "-i",
         str(path),
         "-vf",
-        f"scale={width}:{height},format=gray",
+        filters,
         "-frames:v",
         "1",
         "-f",
@@ -153,4 +200,4 @@ def _read_grayscale_pixels(path: Path, width: int, height: int) -> bytes:
         return b""
     if completed.returncode != 0:
         return b""
-    return completed.stdout[: width * height]
+    return completed.stdout

@@ -180,9 +180,12 @@ def create_review_router(
                 write_frame_candidate_index(job_dir, frame_candidates)
 
             try:
-                review_draft = get_or_build_review_draft(job_dir, version_id)
+                review_draft = get_or_build_review_draft(job_dir, version_id, refresh_claims=True)
                 quality_report = build_quality_report(job_dir)
-                write_quality_report(job_dir, quality_report)
+                if quality_report != load_quality_report(job_dir):
+                    write_quality_report(job_dir, quality_report)
+                    if (job_dir / "download.zip").is_file():
+                        mark_zip_dirty(job_dir)
             except (FileNotFoundError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             store.refresh_artifacts(job_id)

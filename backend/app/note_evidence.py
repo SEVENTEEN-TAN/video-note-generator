@@ -7,14 +7,20 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from .llm import transcript_segment_id
-from .models import NoteDraft, NoteVersionIndex, ReviewDraft, TranscriptPayload, TranscriptSegment
+from .llm import anchor_note_draft_to_segments, transcript_segment_id
+from .models import Chapter, NoteDraft, NoteVersionIndex, ReviewDraft, TranscriptPayload, TranscriptSegment
+from .time_utils import parse_note_quote_time, quote_time_in_chapter
 from .transcript_corrections import load_preferred_transcript_payload
 
 
 EVIDENCE_FILENAME = "evidence.json"
+VIDEO_TIMECODE_PATTERN = re.compile(
+    r"(?<![\d:：])\d{1,3}[:：][0-5]\d[:：][0-5]\d(?:[.,，．]\d{1,3})?(?![\d:：])"
+)
 NUMERIC_CLAIM_PATTERN = re.compile(
-    r"(?<![\w])\d+(?:[.,]\d+)*(?:\s*(?:%|％|倍|个|年|月|日|小时|分钟|秒|元|美元|万元|亿元|GB|MB|TB|KB))?",
+    r"(?<![\d][.,])(?<![A-Za-z0-9_])\d+(?:[.,]\d+)*"
+    r"(?:\s*(?:%|％|倍|个|年|月|日|小时|分钟|秒|元|美元|万元|亿元|GB|MB|TB|KB))?"
+    r"(?![A-Za-z0-9_]|[.,]\d)",
     re.IGNORECASE,
 )
 TECHNICAL_IDENTIFIER_PATTERN = re.compile(
@@ -55,13 +61,134 @@ class EvidenceAudit(BaseModel):
     invalid_key_moment_references: list[int] = Field(default_factory=list)
     unsupported_numeric_claims: dict[int, list[str]] = Field(default_factory=dict)
     unsupported_technical_identifiers: dict[int, list[str]] = Field(default_factory=dict)
+    out_of_chapter_quote_times: dict[int, list[str]] = Field(default_factory=dict)
 
 
-def build_note_evidence_index(job_dir: Path, draft: NoteDraft) -> NoteEvidenceIndex:
+def load_note_transcript(job_dir: Path) -> TranscriptPayload:
     try:
-        transcript = TranscriptPayload.model_validate(load_preferred_transcript_payload(job_dir))
+        return TranscriptPayload.model_validate(load_preferred_transcript_payload(job_dir))
     except (FileNotFoundError, OSError, ValueError):
-        transcript = TranscriptPayload()
+        return TranscriptPayload()
+
+
+def reconcile_note_replay(
+    draft: NoteDraft,
+    segments: list[TranscriptSegment],
+    duration: float | None = None,
+) -> NoteDraft:
+    """Resolve chapter and frame anchors, then retain verifiable local replay links."""
+
+    if segments and any(chapter.start_segment_id or chapter.end_segment_id for chapter in draft.chapters):
+        draft = _anchor_replay(draft, segments, duration)
+        repaired_chapters = _repair_shifted_chapters(draft.chapters, segments)
+        if repaired_chapters != draft.chapters:
+            draft = _anchor_replay(draft.model_copy(update={"chapters": repaired_chapters}), segments, duration)
+
+    chapters = []
+    for chapter in draft.chapters:
+        quotes = []
+        seen = set()
+        for value in chapter.quote_times:
+            quote = parse_note_quote_time(value)
+            if (
+                quote is not None
+                and quote not in seen
+                and quote_time_in_chapter(quote, chapter.start_time, chapter.end_time)
+                and (not segments or any(_segment_supports_quote(segment, quote) for segment in segments))
+            ):
+                quotes.append(value.strip().strip("`").strip())
+                seen.add(quote)
+        chapters.append(chapter.model_copy(update={"quote_times": quotes}))
+    return draft.model_copy(update={"chapters": chapters})
+
+
+def _anchor_replay(draft: NoteDraft, segments: list[TranscriptSegment], duration: float | None) -> NoteDraft:
+    if not draft.visual_anchors:
+        return anchor_note_draft_to_segments(draft, segments, duration)
+    moment_count = len(draft.key_moments)
+    combined = draft.model_copy(update={"key_moments": [*draft.key_moments, *draft.visual_anchors]})
+    anchored = anchor_note_draft_to_segments(combined, segments, duration)
+    return anchored.model_copy(update={
+        "key_moments": anchored.key_moments[:moment_count],
+        "visual_anchors": anchored.key_moments[moment_count:],
+    })
+
+
+def _repair_shifted_chapters(chapters: list[Chapter], segments: list[TranscriptSegment]) -> list[Chapter]:
+    # Only split a following chapter when the misplaced chapter has independent
+    # topic evidence in its lead-in and the three original ranges share edges.
+    repaired = list(chapters)
+    ordered_segments = sorted(segments, key=lambda segment: (segment.start, segment.end))
+    segment_ids = [transcript_segment_id(segment) for segment in ordered_segments]
+    index_by_id = {segment_id: index for index, segment_id in enumerate(segment_ids)}
+    for index in range(1, len(chapters) - 1):
+        previous, current, following = repaired[index - 1 : index + 2]
+        if previous.end_segment_id != current.start_segment_id or current.end_segment_id != following.start_segment_id:
+            continue
+        first = index_by_id.get(current.start_segment_id or "")
+        edge = index_by_id.get(following.start_segment_id or "")
+        last = index_by_id.get(following.end_segment_id or "")
+        if first is None or edge is None or last is None or not first < edge < last:
+            continue
+        displaced = _parse_distinct_quotes(current)
+        following_quotes = [
+            quote for quote in _parse_distinct_quotes(following)
+            if quote_time_in_chapter(quote, following.start_time, following.end_time)
+        ]
+        if len(displaced) < 2 or len(following_quotes) < 2:
+            continue
+        if any(
+            quote_time_in_chapter(quote, current.start_time, current.end_time)
+            or not quote_time_in_chapter(quote, following.start_time, following.end_time)
+            for quote in displaced
+        ):
+            continue
+        next_quote = following_quotes[0]
+        if max(quote[1] for quote in displaced) >= next_quote[0]:
+            continue
+        split = next((
+            position for position in range(edge + 1, last + 1)
+            if _segment_supports_quote(ordered_segments[position], next_quote)
+        ), None)
+        if split is None or not all(
+            any(_segment_supports_quote(segment, quote) for segment in ordered_segments[edge:split])
+            for quote in displaced
+        ):
+            continue
+        old_evidence = _compact_topic_text(" ".join(segment.text for segment in ordered_segments[first:edge]))
+        moved_evidence = _compact_topic_text(" ".join(
+            segment.text for segment in ordered_segments[edge:split]
+            if any(_segment_supports_quote(segment, quote) for quote in displaced)
+        ))
+        neighbor_titles = _compact_topic_text(f"{previous.title} {following.title}")
+        title_terms = {_compact_topic_text(term) for term in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", current.title)}
+        if not any(term in moved_evidence and term not in old_evidence and term not in neighbor_titles for term in title_terms):
+            continue
+        repaired[index - 1] = previous.model_copy(update={"end_segment_id": segment_ids[edge - 1]})
+        repaired[index] = current.model_copy(update={
+            "start_segment_id": segment_ids[edge], "end_segment_id": segment_ids[split - 1],
+        })
+        repaired[index + 1] = following.model_copy(update={"start_segment_id": segment_ids[split]})
+    return repaired
+
+
+def _parse_distinct_quotes(chapter: Chapter) -> list[tuple[int, int]]:
+    return sorted({quote for value in chapter.quote_times if (quote := parse_note_quote_time(value)) is not None})
+
+
+def _compact_topic_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _segment_supports_quote(segment: TranscriptSegment, quote: tuple[int, int]) -> bool:
+    return segment.start < quote[1] + 1 and segment.end > quote[0]
+
+
+def build_note_evidence_index(
+    job_dir: Path, draft: NoteDraft, *, transcript: TranscriptPayload | None = None,
+) -> NoteEvidenceIndex:
+    if transcript is None:
+        transcript = load_note_transcript(job_dir)
     segments = sorted(transcript.segments, key=lambda segment: (segment.start, segment.end, segment.text))
     segment_ids = [transcript_segment_id(segment) for segment in segments]
     index_by_id = {segment_id: index for index, segment_id in enumerate(segment_ids)}
@@ -175,24 +302,21 @@ def audit_active_note_evidence(job_dir: Path) -> EvidenceAudit | None:
     ]
     unsupported_numbers: dict[int, list[str]] = {}
     unsupported_identifiers: dict[int, list[str]] = {}
+    misplaced_quotes: dict[int, list[str]] = {}
     for chapter_evidence in evidence.chapters:
         if chapter_evidence.chapter_index >= len(draft.chapters):
             continue
         chapter = draft.chapters[chapter_evidence.chapter_index]
+        outside = _out_of_chapter_quotes(chapter.quote_times, chapter.start_time, chapter.end_time)
+        if outside:
+            misplaced_quotes[chapter_evidence.chapter_index] = outside
         claim_text = "\n".join([chapter.title, *chapter.bullets, chapter.detail])
         evidence_text = " ".join(
             segments_by_id[segment_id].text
             for segment_id in chapter_evidence.segment_ids
             if segment_id in segments_by_id
         )
-        missing_numbers = _unsupported_claims(
-            _extract_numeric_claims(claim_text),
-            _extract_numeric_claims(evidence_text),
-        )
-        missing_identifiers = _unsupported_claims(
-            _extract_technical_identifiers(claim_text),
-            _extract_technical_identifiers(evidence_text),
-        )
+        missing_numbers, missing_identifiers = audit_claim_text(claim_text, evidence_text)
         if missing_numbers:
             unsupported_numbers[chapter_evidence.chapter_index] = missing_numbers
         if missing_identifiers:
@@ -204,14 +328,12 @@ def audit_active_note_evidence(job_dir: Path) -> EvidenceAudit | None:
         invalid_key_moment_references=invalid_moments,
         unsupported_numeric_claims=unsupported_numbers,
         unsupported_technical_identifiers=unsupported_identifiers,
+        out_of_chapter_quote_times=misplaced_quotes,
     )
 
 
 def audit_review_draft_evidence(job_dir: Path, review_draft: ReviewDraft) -> EvidenceAudit:
-    try:
-        transcript = TranscriptPayload.model_validate(load_preferred_transcript_payload(job_dir))
-    except (FileNotFoundError, OSError, ValueError):
-        transcript = TranscriptPayload()
+    transcript = load_note_transcript(job_dir)
     segments_by_id = {
         transcript_segment_id(segment): segment
         for segment in transcript.segments
@@ -225,7 +347,13 @@ def audit_review_draft_evidence(job_dir: Path, review_draft: ReviewDraft) -> Evi
     invalid_chapters: list[int] = []
     unsupported_numbers: dict[int, list[str]] = {}
     unsupported_identifiers: dict[int, list[str]] = {}
+    misplaced_quotes: dict[int, list[str]] = {}
     for paragraph in review_draft.paragraphs:
+        outside = _out_of_chapter_quotes(
+            review_quote_times(paragraph.body), paragraph.start_time, paragraph.end_time,
+        )
+        if outside:
+            misplaced_quotes[paragraph.chapter_index] = outside
         segment_ids = paragraph.evidence_segment_ids or [
             segment.segment_id
             for segment in paragraph.subtitle_segments
@@ -266,7 +394,29 @@ def audit_review_draft_evidence(job_dir: Path, review_draft: ReviewDraft) -> Evi
         invalid_key_moment_references=invalid_moments,
         unsupported_numeric_claims=unsupported_numbers,
         unsupported_technical_identifiers=unsupported_identifiers,
+        out_of_chapter_quote_times=misplaced_quotes,
     )
+
+
+def _out_of_chapter_quotes(values: list[str], start: float, end: float) -> list[str]:
+    return list(dict.fromkeys(
+        value for value in values
+        if (quote := parse_note_quote_time(value)) is not None and not quote_time_in_chapter(quote, start, end)
+    ))
+
+
+def review_quote_times(body: str) -> list[str]:
+    values: list[str] = []
+    in_references = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped in {"参考时间：", "参考时间:"}:
+            in_references = True
+        elif in_references and stripped.startswith("- ") and parse_note_quote_time(stripped[2:]) is not None:
+            values.append(stripped[2:].strip().strip("`"))
+        elif stripped:
+            in_references = False
+    return values
 
 
 def audit_claim_text(claim_text: str, evidence_text: str) -> tuple[list[str], list[str]]:
@@ -283,7 +433,8 @@ def audit_claim_text(claim_text: str, evidence_text: str) -> tuple[list[str], li
 
 
 def _extract_numeric_claims(text: str) -> list[str]:
-    return _unique_matches(NUMERIC_CLAIM_PATTERN, text)
+    # Video timecodes locate evidence. Their components are not numeric claims.
+    return _unique_matches(NUMERIC_CLAIM_PATTERN, VIDEO_TIMECODE_PATTERN.sub(" ", text))
 
 
 def _extract_technical_identifiers(text: str) -> list[str]:

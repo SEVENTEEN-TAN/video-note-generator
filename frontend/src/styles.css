@@ -1713,10 +1713,11 @@ textarea:focus {
   pointer-events: none;
   position: absolute;
   right: 0;
-  top: calc(100% + 8px);
+  top: 100%;
   transform: translateY(-4px);
   transition: opacity 0.16s ease, transform 0.16s ease;
-  width: min(360px, calc(100vw - 40px));
+  visibility: hidden;
+  width: min(420px, calc(100vw - 40px));
   z-index: 1000;
 }
 
@@ -1725,11 +1726,16 @@ textarea:focus {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
+  visibility: visible;
 }
 
 .quality-popover-head {
   display: grid;
-  gap: 3px;
+  gap: 5px;
+}
+
+.quality-popover-head .small-button {
+  justify-self: start;
 }
 
 .quality-popover-head strong {
@@ -1787,7 +1793,9 @@ textarea:focus {
 .quality-issues {
   display: grid;
   gap: 6px;
-  margin-top: 10px;
+  margin-top: 6px;
+  max-height: min(260px, 40vh);
+  overflow: auto;
 }
 
 .quality-issue {

@@ -26,6 +26,7 @@ type ReviewWorkflow = {
   isFrameReviewOpen: boolean;
   openFrameReview: () => void;
   openManualReview: () => Promise<void>;
+  recheckQualityReport: () => Promise<void>;
   resetReviewWorkflow: () => void;
   reviewDraftSavingId: string;
   saveReviewParagraph: (
@@ -101,6 +102,28 @@ export function useReviewWorkflow({
     }
   }
 
+  async function recheckQualityReport() {
+    if (!job?.job_id) {
+      return;
+    }
+    const requestJobId = job.job_id;
+    const requestEpoch = operationEpochRef.current;
+    await refreshQualityReport();
+    if (!isCurrentRequest(requestJobId, requestEpoch)) {
+      return;
+    }
+    try {
+      const nextJob = await fetchJob(requestJobId);
+      if (isCurrentRequest(requestJobId, requestEpoch)) {
+        setJob((current) => (current?.job_id === requestJobId ? nextJob : current));
+      }
+    } catch (error) {
+      if (isCurrentRequest(requestJobId, requestEpoch)) {
+        setFrameCandidateError(error instanceof Error ? error.message : "任务状态刷新失败。");
+      }
+    }
+  }
+
   async function handleSaveReviewParagraph(
     paragraphId: string,
     body: string,
@@ -164,6 +187,7 @@ export function useReviewWorkflow({
     isFrameReviewOpen,
     openFrameReview,
     openManualReview: handleManualReview,
+    recheckQualityReport,
     resetReviewWorkflow,
     reviewDraftSavingId,
     saveReviewParagraph: handleSaveReviewParagraph

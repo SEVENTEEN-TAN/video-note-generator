@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .atomic_io import atomic_write_text
+from .ffmpeg_tools import FFmpegError
+from .frame_quality import analyze_frame_visual_quality
 from .models import (
     ChapterQualityReport,
     FrameCandidateIndex,
@@ -16,10 +18,11 @@ from .models import (
     ReviewDraft,
     TranscriptPayload,
 )
-from .note_evidence import EvidenceAudit, audit_active_note_evidence, audit_review_draft_evidence
+from .note_evidence import EvidenceAudit, audit_active_note_evidence, audit_review_draft_evidence, review_quote_times
+from .note_versions import NOTE_FRAME_BLOCK_PATTERN, resolve_job_relative_path
 from .operation_leases import assert_current_operation_lease
 from .review_drafts import load_review_draft
-from .time_utils import seconds_to_hhmmss
+from .time_utils import parse_note_quote_time, quote_time_in_chapter, seconds_to_hhmmss
 from .transcript_corrections import TranscriptCorrectionError, load_preferred_transcript_payload
 
 
@@ -31,6 +34,8 @@ IMAGE_PATTERN = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 HEADING_PATTERN = re.compile(r"^###\s+(.+?)\s*$")
 TIME_RANGE_PATTERN = re.compile(r"`?(\d{2}:\d{2}:\d{2})\s+-\s+(\d{2}:\d{2}:\d{2})`?")
 REFERENCE_TIME_PATTERN = re.compile(r"\d{2}:\d{2}:\d{2}\s+-\s+\d{2}:\d{2}:\d{2}")
+EXPOSURE_FRAME_FLAGS = {"black_frame", "white_frame", "underexposed", "overexposed"}
+PIXEL_FRAME_FLAGS = EXPOSURE_FRAME_FLAGS | {"low_contrast", "blurry_frame"}
 
 
 @dataclass(frozen=True)
@@ -73,7 +78,7 @@ def build_quality_report(job_dir: Path) -> QualityReport:
                 QualityIssue(
                     severity="warning",
                     type="low_chapter_coverage",
-                    message="Chapter note is short compared with transcript coverage.",
+                    message="正文相对本章字幕偏短，请核对是否漏掉知识点。",
                     chapter_index=section.index,
                 )
             )
@@ -84,7 +89,7 @@ def build_quality_report(job_dir: Path) -> QualityReport:
                 QualityIssue(
                     severity="info",
                     type="missing_chapter_frame",
-                    message="Chapter is text-only.",
+                    message="本章为纯文字。",
                     chapter_index=section.index,
                 )
             )
@@ -95,7 +100,7 @@ def build_quality_report(job_dir: Path) -> QualityReport:
                 QualityIssue(
                     severity="info",
                     type="missing_timestamp_reference",
-                    message="Chapter has no explicit reference timestamp range.",
+                    message="本章未找到明确的视频引用时间段。",
                     chapter_index=section.index,
                 )
             )
@@ -123,7 +128,7 @@ def build_quality_report(job_dir: Path) -> QualityReport:
         if review_draft is not None
         else None
     )
-    _append_candidate_visual_issues(job_dir, issues, selected_frame_ids)
+    _append_candidate_visual_issues(job_dir, issues, note_text, selected_frame_ids)
     evidence_audit = (
         audit_review_draft_evidence(job_dir, review_draft)
         if review_draft is not None
@@ -131,6 +136,17 @@ def build_quality_report(job_dir: Path) -> QualityReport:
     )
     if evidence_audit is not None:
         _append_evidence_issues(evidence_audit, issues)
+    else:
+        for section in sections:
+            if section.end_time <= section.start_time:
+                continue
+            misplaced = [
+                value for value in review_quote_times(section.body)
+                if (quote := parse_note_quote_time(value)) is not None
+                and not quote_time_in_chapter(quote, section.start_time, section.end_time)
+            ]
+            if misplaced:
+                _append_out_of_chapter_quote_issue(section.index, list(dict.fromkeys(misplaced)), issues)
     _append_generation_stability_issues(job_dir, issues)
 
     scores = _score_report(sections, chapter_reports, issues)
@@ -282,7 +298,7 @@ def _sections_from_review_draft(draft: ReviewDraft) -> list[NoteSection]:
 
 def _find_section_time_range(lines: list[str]) -> tuple[float, float]:
     for line in lines[:8]:
-        match = TIME_RANGE_PATTERN.search(line)
+        match = TIME_RANGE_PATTERN.fullmatch(line.strip())
         if match:
             return _hhmmss_to_seconds(match.group(1)), _hhmmss_to_seconds(match.group(2))
     return 0.0, 0.0
@@ -329,7 +345,7 @@ def _append_duplicate_frame_issues(sections: list[NoteSection], issues: list[Qua
             QualityIssue(
                 severity="warning",
                 type="duplicate_frame_reference",
-                message="The same frame is referenced more than once.",
+                message="同一张配图出现了多次。",
                 chapter_index=duplicate_chapter.get(path),
                 frame_ids=[path],
             )
@@ -339,6 +355,7 @@ def _append_duplicate_frame_issues(sections: list[NoteSection], issues: list[Qua
 def _append_candidate_visual_issues(
     job_dir: Path,
     issues: list[QualityIssue],
+    note_text: str,
     selected_frame_ids: set[str] | None = None,
 ) -> None:
     path = job_dir / "review" / "frame_candidates.json"
@@ -349,16 +366,20 @@ def _append_candidate_visual_issues(
     except (OSError, ValueError):
         return
 
+    exported_frames_by_time: dict[str, set[str]] = {}
+    for raw_path, timestamp in NOTE_FRAME_BLOCK_PATTERN.findall(note_text):
+        exported_frames_by_time.setdefault(timestamp, set()).add(raw_path.strip())
+
     labels = {
-        "black_frame": "black or nearly black",
-        "white_frame": "white or nearly white",
-        "underexposed": "underexposed",
-        "overexposed": "overexposed",
-        "low_contrast": "low contrast",
-        "blurry_frame": "possibly blurry",
-        "outside_chapter": "outside the chapter's time range",
-        "anchor_mismatch": "too far from the subtitle cue",
-        "transition_frame": "possibly captured during a transition or rapid animation",
+        "black_frame": "接近黑屏",
+        "white_frame": "接近白屏",
+        "underexposed": "画面偏暗",
+        "overexposed": "画面偏亮",
+        "low_contrast": "对比度偏低",
+        "blurry_frame": "可能模糊",
+        "outside_chapter": "超出本章时间段",
+        "anchor_mismatch": "偏离字幕定位",
+        "transition_frame": "疑似转场或快速动画",
     }
     for candidate in index.candidates:
         selected = (
@@ -369,6 +390,11 @@ def _append_candidate_visual_issues(
         if not selected:
             continue
         visual_flags = [flag for flag in candidate.risk_flags if flag in labels]
+        if EXPOSURE_FRAME_FLAGS.intersection(visual_flags):
+            export_paths = exported_frames_by_time.get(seconds_to_hhmmss(candidate.time), set())
+            pixel_flags = _recheck_pixel_frame_flags(job_dir, candidate.path, export_paths)
+            if pixel_flags is not None:
+                visual_flags = [*pixel_flags, *(flag for flag in visual_flags if flag not in PIXEL_FRAME_FLAGS)]
         if not visual_flags:
             continue
         severe = any(
@@ -380,14 +406,28 @@ def _append_candidate_visual_issues(
                 severity="error" if severe else "warning",
                 type="selected_frame_visual_risk",
                 message=(
-                    "Selected frame has visual risk: "
-                    + ", ".join(labels[flag] for flag in visual_flags)
-                    + f" (quality score {candidate.quality_score:.0%})."
+                    f"{seconds_to_hhmmss(candidate.time)} 的已选画面"
+                    + "、".join(labels[flag] for flag in visual_flags)
+                    + "。请预览确认内容是否清楚。"
                 ),
                 chapter_index=candidate.chapter_index,
                 frame_ids=[candidate.id],
             )
         )
+
+
+def _recheck_pixel_frame_flags(job_dir: Path, candidate_path: str, export_paths: set[str]) -> tuple[str, ...] | None:
+    # ZIP exports omit candidate images. Use the published image only when the timestamp identifies it uniquely.
+    paths = (candidate_path, *export_paths) if len(export_paths) == 1 else (candidate_path,)
+    for path in dict.fromkeys(paths):
+        try:
+            frame_path = resolve_job_relative_path(job_dir, path)
+            quality = analyze_frame_visual_quality(frame_path)
+        except (FFmpegError, OSError, ValueError):
+            continue
+        if quality.available:
+            return quality.risk_flags
+    return None
 
 
 def _append_generation_stability_issues(job_dir: Path, issues: list[QualityIssue]) -> None:
@@ -401,19 +441,16 @@ def _append_generation_stability_issues(job_dir: Path, issues: list[QualityIssue
         except json.JSONDecodeError:
             continue
         message = str(event.get("message") or "")
-        stage = str(event.get("stage") or "")
         details = event.get("details") if isinstance(event.get("details"), dict) else {}
         finish_reason = str(details.get("finish_reason") or "")
         if message in {"invalid_json", "failed"} or "fallback" in message or finish_reason in {"length", "content_filter"}:
-            instability_count += 1
-        if stage == "reduce_note_drafts" and message == "fallback_to_deterministic_merge":
             instability_count += 1
     if instability_count:
         issues.append(
             QualityIssue(
                 severity="warning",
                 type="generation_instability",
-                message=f"Generation had {instability_count} retry, fallback, or truncation signals.",
+                message=f"任务日志中有 {instability_count} 条重试、回退或截断记录。",
             )
         )
 
@@ -424,7 +461,7 @@ def _append_evidence_issues(audit: EvidenceAudit, issues: list[QualityIssue]) ->
             QualityIssue(
                 severity="error",
                 type="stale_evidence_transcript",
-                message="The transcript changed after this note evidence index was generated.",
+                message="字幕已更新，当前笔记使用的证据需要重新核对。",
             )
         )
     for chapter_index in audit.invalid_chapter_references:
@@ -432,7 +469,7 @@ def _append_evidence_issues(audit: EvidenceAudit, issues: list[QualityIssue]) ->
             QualityIssue(
                 severity="error",
                 type="invalid_chapter_evidence_reference",
-                message="Chapter evidence references do not resolve to the current transcript.",
+                message="本章的证据引用无法在当前字幕中定位。",
                 chapter_index=chapter_index,
             )
         )
@@ -441,16 +478,17 @@ def _append_evidence_issues(audit: EvidenceAudit, issues: list[QualityIssue]) ->
             QualityIssue(
                 severity="warning",
                 type="invalid_key_moment_evidence_reference",
-                message=f"Key moment {moment_index + 1} does not resolve to the current transcript.",
+                message=f"第 {moment_index + 1} 个配图定位无法在当前字幕中找到。",
             )
         )
+    for chapter_index, quote_times in audit.out_of_chapter_quote_times.items():
+        _append_out_of_chapter_quote_issue(chapter_index, quote_times, issues)
     for chapter_index, claims in audit.unsupported_numeric_claims.items():
         issues.append(
             QualityIssue(
                 severity="warning",
                 type="unsupported_numeric_evidence",
-                message="Numeric claims were not found verbatim in the chapter transcript evidence: "
-                + ", ".join(claims),
+                message="这些数字未在本章字幕中找到，请核对字幕或课件：" + "、".join(claims),
                 chapter_index=chapter_index,
             )
         )
@@ -459,11 +497,21 @@ def _append_evidence_issues(audit: EvidenceAudit, issues: list[QualityIssue]) ->
             QualityIssue(
                 severity="info",
                 type="unsupported_technical_identifier",
-                message="Technical identifiers were not found verbatim in the chapter transcript evidence: "
-                + ", ".join(identifiers),
+                message="这些术语未在本章字幕中找到相同写法：" + "、".join(identifiers),
                 chapter_index=chapter_index,
             )
         )
+
+
+def _append_out_of_chapter_quote_issue(chapter_index: int, quote_times: list[str], issues: list[QualityIssue]) -> None:
+    issues.append(
+        QualityIssue(
+            severity="warning",
+            type="out_of_chapter_quote_time",
+            message=f"请核对回看时间（{'、'.join(quote_times)}），必要时标明跨章引用。",
+            chapter_index=chapter_index,
+        )
+    )
 
 
 def _score_report(
@@ -488,6 +536,7 @@ def _score_report(
     )
     unsupported_numbers = sum(issue.type == "unsupported_numeric_evidence" for issue in issues)
     unsupported_identifiers = sum(issue.type == "unsupported_technical_identifier" for issue in issues)
+    outside_chapter_quotes = sum(issue.type == "out_of_chapter_quote_time" for issue in issues)
     coverage = _clamp01(1.0 - (low_coverage / chapter_count) * 0.7 - (missing_refs / chapter_count) * 0.2)
     structure = _clamp01(1.0 if sections else 0.0)
     frames = _clamp01(
@@ -499,6 +548,7 @@ def _score_report(
     evidence = _clamp01(
         1.0
         - min(0.8, invalid_evidence * 0.4)
+        - min(0.25, outside_chapter_quotes * 0.08)
         - min(0.45, unsupported_numbers * 0.15)
         - min(0.2, unsupported_identifiers * 0.05)
     )
@@ -512,12 +562,7 @@ def _score_report(
 
 
 def _status_from_scores(scores: QualityScores, issues: list[QualityIssue]) -> str:
-    if any(issue.severity == "error" for issue in issues) or min(
-        scores.coverage,
-        scores.frames,
-        scores.stability,
-        scores.evidence,
-    ) < 0.5:
+    if any(issue.severity == "error" for issue in issues):
         return "needs_attention"
     if any(issue.type != "missing_chapter_frame" for issue in issues) or min(
         scores.coverage, scores.frames, scores.stability, scores.evidence

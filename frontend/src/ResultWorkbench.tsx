@@ -60,6 +60,7 @@ type ResultWorkbenchProps = {
     isSwitchingVersion: boolean;
     onFinalize: () => void;
     onManualReview: () => void;
+    onRefreshQuality: () => Promise<void>;
     onRegenerate: () => void;
     onRegenerateChunk: (chunkId: string) => void;
     onVersionChange: (event: ChangeEvent<HTMLSelectElement>) => void;
@@ -113,6 +114,7 @@ export function ResultWorkbench({
     isSwitchingVersion,
     onFinalize: onFinalizeJob,
     onManualReview,
+    onRefreshQuality,
     onRegenerate: onRegenerateNote,
     onRegenerateChunk: onRegenerateNoteChunk,
     onVersionChange: onNoteVersionChange,
@@ -171,7 +173,9 @@ export function ResultWorkbench({
         {isRegenerating ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />}
         重新生成
       </button>
-      {qualityReport && <QualityStatusControl report={qualityReport} />}
+      {(qualityReport || qualityReportError) && (
+        <QualityStatusControl report={qualityReport} disabled={isBusy} onRefresh={onRefreshQuality} />
+      )}
       <button className="small-button manual-review-button" disabled={isBusy} onClick={onManualReview} type="button">
         <FileSearch size={15} />
         核对笔记与配图

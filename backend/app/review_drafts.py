@@ -127,7 +127,9 @@ def build_review_draft(job_dir: Path, version_id: str | None = None) -> ReviewDr
     return draft
 
 
-def get_or_build_review_draft(job_dir: Path, version_id: str | None = None) -> ReviewDraft:
+def get_or_build_review_draft(
+    job_dir: Path, version_id: str | None = None, *, refresh_claims: bool = False
+) -> ReviewDraft:
     resolved = resolve_review_version_id(job_dir, version_id)
     draft = load_review_draft(job_dir, resolved)
     note_path = review_note_path(job_dir, resolved)
@@ -136,6 +138,21 @@ def get_or_build_review_draft(job_dir: Path, version_id: str | None = None) -> R
         source_hash = hashlib.sha256(note_text.encode("utf-8")).hexdigest()
         if source_hash in {draft.source_note_sha256, draft.finalized_note_sha256}:
             if draft.schema_version >= 2 and draft.source_transcript_sha256:
+                if not refresh_claims:
+                    return draft
+                paragraphs = []
+                for paragraph in draft.paragraphs:
+                    numbers, identifiers = audit_claim_text(
+                        "\n".join([paragraph.title, paragraph.body]),
+                        " ".join(segment.text for segment in paragraph.subtitle_segments),
+                    )
+                    paragraphs.append(paragraph.model_copy(update={
+                        "unsupported_numeric_claims": numbers,
+                        "unsupported_technical_identifiers": identifiers,
+                    }))
+                if paragraphs != draft.paragraphs:
+                    draft = draft.model_copy(update={"paragraphs": paragraphs})
+                    write_review_draft(job_dir, draft, resolved)
                 return draft
             return upgrade_review_draft_evidence(job_dir, draft, resolved)
     return build_review_draft(job_dir, resolved)
@@ -275,11 +292,11 @@ def _review_chapters_from_draft(note_draft: NoteDraft | None) -> list[ParsedRevi
 
 
 def _chapter_from_lines(index: int, title: str, lines: list[str]) -> ParsedReviewChapter:
-    start_time = 0.0
+    start_time = None
     end_time = 0.0
     body_lines: list[str] = []
     for line in lines:
-        time_match = TIME_RANGE_PATTERN.search(line)
+        time_match = TIME_RANGE_PATTERN.fullmatch(line.strip()) if start_time is None else None
         if time_match:
             start_time = _hhmmss_to_seconds(time_match.group(1))
             end_time = _hhmmss_to_seconds(time_match.group(2))
@@ -292,7 +309,9 @@ def _chapter_from_lines(index: int, title: str, lines: list[str]) -> ParsedRevie
         if stripped.startswith(">"):
             continue
         body_lines.append(stripped)
-    return ParsedReviewChapter(index=index, title=title, start_time=start_time, end_time=end_time, body="\n".join(body_lines))
+    return ParsedReviewChapter(
+        index=index, title=title, start_time=start_time or 0.0, end_time=end_time, body="\n".join(body_lines),
+    )
 
 
 def _load_transcript(job_dir: Path) -> TranscriptPayload:
