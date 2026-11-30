@@ -231,11 +231,13 @@ export function FrameReviewModal({
         </div>
 
         <div className="modal-footer">
-          {canFinalize && onFinalize && (
+          {canFinalize && onFinalize ? (
             <button className="small-button strong" disabled={isBusy || isFinalizing} onClick={onFinalize} type="button">
               {isFinalizing ? <Loader2 className="spin" size={14} /> : <CheckCircle2 size={14} />}
               确认定稿
             </button>
+          ) : (
+            <span className="hint-text">已定稿 · 替换配图或编辑正文后可直接重新定稿</span>
           )}
           <button className="small-button" onClick={onClose} type="button">
             完成

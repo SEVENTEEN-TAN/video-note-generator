@@ -355,3 +355,19 @@ def test_evidence_audit_matches_chinese_adjacent_lowercase_identifiers_and_skips
 
     assert identifiers == ["MagicNet-9"]
 
+
+def test_evidence_audit_supports_bilingual_acronyms_and_inline_definitions() -> None:
+    note = (
+        "对比标准 AE 与降噪自编码器（DAE），使用 BCE 损失与 ELBO 目标，"
+        "并在大模型（LLM）场景类比；补充虚构模型 GPT-9 与未知缩写 XYZQ。"
+    )
+    evidence = (
+        "我们对比一下标准自编码器和去噪自编码器，这里可以用二元交叉熵和变分下界，"
+        "就像大模型生成一样。"
+    )
+
+    _numbers, identifiers = audit_claim_text(note, evidence)
+
+    assert identifiers == ["GPT-9", "XYZQ"]
+
+

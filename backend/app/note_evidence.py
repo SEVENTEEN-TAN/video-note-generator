@@ -39,6 +39,36 @@ TECHNICAL_IDENTIFIER_PATTERN = re.compile(
 EVIDENCE_ASCII_TOKEN_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.-]*(?![A-Za-z0-9_])"
 )
+INLINE_ACRONYM_DEF_PATTERN = re.compile(
+    r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9\s/-]{1,28}?)\s*[（(]\s*([A-Z][A-Za-z0-9_-]{1,15})\s*[）)]"
+)
+BILINGUAL_TECHNICAL_ALIASES: dict[str, tuple[str, ...]] = {
+    "ae": ("autoencoder", "auto-encoder", "自编码器", "自编码"),
+    "dae": ("denoisingautoencoder", "denoising", "降噪自编码器", "去噪自编码器", "降噪自编码", "去噪自编码"),
+    "vae": ("variationalautoencoder", "variational", "变分自编码器", "变分自编码"),
+    "bce": ("binarycrossentropy", "二元交叉熵", "二分类交叉熵", "交叉熵"),
+    "mse": ("meansquarederror", "均方误差", "平方误差"),
+    "kl": ("kullback", "散度", "相对熵"),
+    "elbo": ("evidencelowerbound", "证据下界", "变分下界"),
+    "cnn": ("convolutional", "卷积神经网络", "卷积网络"),
+    "rnn": ("recurrent", "循环神经网络"),
+    "dnn": ("deepneural", "深度神经网络", "全连接"),
+    "mlp": ("multilayerperceptron", "多层感知机"),
+    "gan": ("generativeadversarial", "生成对抗网络"),
+    "llm": ("largelanguagemodel", "大模型", "大语言模型"),
+    "nlp": ("naturallanguage", "自然语言处理"),
+    "sgd": ("stochasticgradient", "随机梯度下降"),
+    "api": ("接口", "方法", "函数"),
+    "gpu": ("显卡", "图形处理器", "cuda"),
+    "cpu": ("处理器",),
+    "conv2d": ("卷积层", "二维卷积", "卷积"),
+    "convtranspose2d": ("反卷积", "转置卷积", "上采样"),
+    "mnist": ("手写数字", "mlist", "m-list", "amnist"),
+    "covid-19": ("covid", "新冠", "肺炎"),
+    "prml": ("patternrecognition", "bishop"),
+    "unet": ("u-net", "u型", "u形"),
+    "clip": ("提示词", "图文对齐"),
+}
 
 
 class ChapterEvidence(BaseModel):
@@ -434,9 +464,11 @@ def audit_claim_text(claim_text: str, evidence_text: str) -> tuple[list[str], li
             _extract_numeric_claims(claim_text),
             _extract_evidence_numeric_claims(evidence_text),
         ),
-        _unsupported_claims(
+        _unsupported_technical_identifiers(
             _extract_technical_identifiers(claim_text),
             _extract_evidence_technical_identifiers(evidence_text),
+            claim_text=claim_text,
+            evidence_text=evidence_text,
         ),
     )
 
@@ -447,6 +479,40 @@ def _extract_evidence_technical_identifiers(text: str) -> list[str]:
     # or directly adjacent to Chinese characters without spaces.
     identifiers.extend(_unique_matches(EVIDENCE_ASCII_TOKEN_PATTERN, text))
     return identifiers
+
+
+def _unsupported_technical_identifiers(
+    claims: list[str],
+    evidence_claims: list[str],
+    *,
+    claim_text: str,
+    evidence_text: str,
+) -> list[str]:
+    normalized_evidence_tokens = {
+        _normalize_evidence_text(value)
+        for value in evidence_claims
+    }
+    normalized_evidence_blob = _normalize_evidence_text(evidence_text)
+    inline_defs: dict[str, list[str]] = {}
+    for term, acronym in INLINE_ACRONYM_DEF_PATTERN.findall(claim_text):
+        key = _normalize_evidence_text(acronym)
+        norm_term = _normalize_evidence_text(term)
+        if key and len(norm_term) >= 2:
+            inline_defs.setdefault(key, []).append(norm_term)
+
+    missing: list[str] = []
+    for claim in claims:
+        normalized = _normalize_evidence_text(claim)
+        if normalized in normalized_evidence_tokens:
+            continue
+        aliases = BILINGUAL_TECHNICAL_ALIASES.get(normalized, ())
+        if aliases and any(alias in normalized_evidence_blob for alias in aliases):
+            continue
+        defined_terms = inline_defs.get(normalized, ())
+        if defined_terms and any(term in normalized_evidence_blob for term in defined_terms):
+            continue
+        missing.append(claim)
+    return missing[:8]
 
 
 def _extract_numeric_claims(text: str) -> list[str]:

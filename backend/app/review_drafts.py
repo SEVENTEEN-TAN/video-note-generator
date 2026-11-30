@@ -240,7 +240,17 @@ def update_review_draft_paragraph(
             updated_paragraphs.append(updated_paragraph)
     if not found:
         raise FileNotFoundError(f"Review paragraph not found: {paragraph_id}")
-    updated = draft.model_copy(update={"paragraphs": updated_paragraphs})
+    updates: dict = {"paragraphs": updated_paragraphs}
+    note_path = job_dir / "note.md"
+    if draft.finalized_note_sha256 and note_path.exists():
+        current_note_hash = hashlib.sha256(
+            note_path.read_text(encoding="utf-8-sig").encode("utf-8")
+        ).hexdigest()
+        if draft.finalized_note_sha256 == current_note_hash:
+            # Post-finalization refinement rebases cleanly onto the finalized note.
+            updates["source_note_sha256"] = current_note_hash
+            updates["finalized_note_sha256"] = ""
+    updated = draft.model_copy(update=updates)
     write_review_draft(job_dir, updated, resolved)
     return updated
 

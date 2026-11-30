@@ -16,6 +16,12 @@ SAMPLE_HEIGHT = 54
 HASH_WIDTH = 8
 DARK_PIXEL = 18
 BRIGHT_PIXEL = 238
+# Standard WPS / PowerPoint editor slide-canvas regions (normalized x0, y0, x1, y1)
+# so an edit-view slide (with sidebar/toolbar) matches its full-screen slideshow counterpart.
+SLIDE_EDITOR_CROP_BOXES: tuple[tuple[float, float, float, float], ...] = (
+    (0.125, 0.075, 0.955, 0.895),
+    (0.15, 0.14, 0.95, 0.88),
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +34,7 @@ class FrameVisualQuality:
     dark_ratio: float | None
     bright_ratio: float | None
     risk_flags: tuple[str, ...]
+    slide_crop_hashes: tuple[str, ...] = ()
 
 
 def _is_supported_image(path: Path) -> bool:
@@ -188,14 +195,23 @@ def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVis
     penalty += 0.18 if "low_contrast" in flags else 0.0
     penalty += 0.27 if "blurry_frame" in flags else 0.0
     exposure_balance = max(0.0, 1.0 - abs(brightness - 0.5) * 1.6)
+    effective_contrast = contrast
     # Legible light-background slides (formulas/diagrams) and dark-theme code IDEs carry
-    # crisp edge detail without mid-gray photo brightness; avoid penalizing them in ranking.
+    # crisp edge detail without mid-gray photo brightness or dense whole-frame variance;
+    # avoid penalizing clean white margins in ranking.
     if detail_ratio >= 0.05 and not any(
         flag in flags for flag in ("black_frame", "white_frame", "underexposed", "overexposed")
     ):
         exposure_balance = max(exposure_balance, 0.85)
-    base_score = 0.45 * min(1.0, sharpness / 0.30) + 0.30 * min(1.0, contrast / 0.22) + 0.25 * exposure_balance
+        if bright_ratio >= 0.65 and "blurry_frame" not in flags:
+            effective_contrast = max(contrast, min(0.22, sharpness * 1.15))
+    base_score = (
+        0.45 * min(1.0, sharpness / 0.30)
+        + 0.30 * min(1.0, effective_contrast / 0.22)
+        + 0.25 * exposure_balance
+    )
     score = max(0.0, min(1.0, base_score - penalty))
+    crop_hashes = _slide_crop_hashes(pixels, width, height) if (width >= 32 and height >= 18) else ()
 
     return FrameVisualQuality(
         available=True,
@@ -206,7 +222,29 @@ def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVis
         dark_ratio=round(dark_ratio, 3),
         bright_ratio=round(bright_ratio, 3),
         risk_flags=tuple(flags),
+        slide_crop_hashes=crop_hashes,
     )
+
+
+def _slide_crop_hashes(pixels: bytes, width: int, height: int) -> tuple[str, ...]:
+    hashes: list[str] = []
+    for x0, y0, x1, y1 in SLIDE_EDITOR_CROP_BOXES:
+        ix0, iy0 = int(round(width * x0)), int(round(height * y0))
+        ix1, iy1 = int(round(width * x1)), int(round(height * y1))
+        cw, ch = max(1, ix1 - ix0), max(1, iy1 - iy0)
+        vals: list[float] = []
+        for row in range(HASH_WIDTH):
+            ry0 = iy0 + (row * ch) // HASH_WIDTH
+            ry1 = max(ry0 + 1, iy0 + ((row + 1) * ch) // HASH_WIDTH)
+            for col in range(HASH_WIDTH):
+                cx0 = ix0 + (col * cw) // HASH_WIDTH
+                cx1 = max(cx0 + 1, ix0 + ((col + 1) * cw) // HASH_WIDTH)
+                total = sum(pixels[y * width + x] for y in range(ry0, ry1) for x in range(cx0, cx1))
+                vals.append(total / ((ry1 - ry0) * (cx1 - cx0)))
+        avg = sum(vals) / len(vals)
+        bits = "".join("1" if value >= avg else "0" for value in vals)
+        hashes.append(f"{int(bits, 2):016x}")
+    return tuple(hashes)
 
 
 def _laplacian_metrics(pixels: bytes, width: int, height: int) -> tuple[float, float]:

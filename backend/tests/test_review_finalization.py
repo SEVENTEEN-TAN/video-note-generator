@@ -611,3 +611,71 @@ def test_review_api_replaces_other_chapter_frame_in_one_revision(tmp_path, monke
     assert [p["selected_frame_ids"] for p in swapped.json()["paragraphs"]] == [[], [new_id]]
     assert [p.body for p in load_review_draft(job_dir).paragraphs] == [outgoing.body, incoming.body]
     assert client.patch(endpoint, params=params, json=payload).status_code == 409
+
+
+def test_post_finalization_edit_automatically_reopens_review_and_allows_refinalize(tmp_path, monkeypatch) -> None:
+    outputs_root = tmp_path / "outputs"
+    job_id = "refinalize-job"
+    job_dir = outputs_root / job_id
+    job_dir.mkdir(parents=True)
+    seed_review_job(job_dir)
+    (job_dir / "transcript.json").write_text(
+        '{"text":"Intro detail. Advanced detail.","segments":['
+        '{"start":0,"end":60,"text":"Intro detail."},'
+        '{"start":60,"end":120,"text":"Advanced detail."}]}',
+        encoding="utf-8",
+    )
+    build_review_draft(job_dir)
+    mark_note_review_pending(job_dir)
+    store = JobStore(outputs_root)
+    store.create(job_id)
+    store.update(job_id, status=main.JobStatus.awaiting_note_review, step="等待复核笔记", progress=92)
+    monkeypatch.setattr(main, "OUTPUTS_ROOT", outputs_root)
+    monkeypatch.setattr(main, "store", store)
+    client = TestClient(app)
+
+    # First finalization succeeds
+    first_fin = client.post(f"/api/jobs/{job_id}/finalize")
+    assert first_fin.status_code == 200
+    assert first_fin.json()["status"] == "succeeded"
+    assert not (job_dir / NOTE_REVIEW_PENDING_MARKER).exists()
+
+    # Post-finalization paragraph/frame edit reopens awaiting_note_review cleanly
+    draft = load_review_draft(job_dir)
+    assert draft is not None
+    state = client.get(f"/api/jobs/{job_id}").json()
+    patched = client.patch(
+        f"/api/jobs/{job_id}/review-draft/paragraphs/{draft.paragraphs[0].id}",
+        params={
+            "expected_state_revision": state["state_revision"],
+            "expected_artifact_revision": state["artifact_revision"],
+        },
+        json={
+            "body": "Refined intro detail after finalization.",
+            "selected_frame_ids": [],
+            "status": "approved",
+        },
+    )
+    assert patched.status_code == 200
+    assert (job_dir / NOTE_REVIEW_PENDING_MARKER).exists()
+    reopened_state = client.get(f"/api/jobs/{job_id}").json()
+    assert reopened_state["status"] == "awaiting_note_review"
+
+    # Second finalization succeeds and updates note.md + frames + download.zip
+    second_fin = client.post(
+        f"/api/jobs/{job_id}/finalize",
+        params={
+            "expected_state_revision": reopened_state["state_revision"],
+            "expected_artifact_revision": reopened_state["artifact_revision"],
+        },
+    )
+    assert second_fin.status_code == 200
+    assert second_fin.json()["status"] == "succeeded"
+    assert not (job_dir / NOTE_REVIEW_PENDING_MARKER).exists()
+    final_note = (job_dir / "note.md").read_text(encoding="utf-8-sig")
+    assert "Refined intro detail after finalization." in final_note
+    assert "![Selected intro frame]" not in final_note
+    assert "![Selected advanced frame](frames/frame_001.jpg)" in final_note
+    with ZipFile(job_dir / "download.zip") as archive:
+        assert "Refined intro detail after finalization." in archive.read("note.md").decode("utf-8-sig")
+

@@ -36,6 +36,7 @@ from ..review_finalization import (
     finalize_reviewed_note,
     is_note_review_pending,
     is_review_finalization_in_progress,
+    mark_note_review_pending,
 )
 from ..review_quality import (
     build_quality_report,
@@ -70,6 +71,29 @@ def create_review_router(
         if is_review_finalization_in_progress(job_dir):
             raise HTTPException(status_code=409, detail="定稿尚未完成，请先重试定稿。")
         return job_dir
+
+    def reopen_review_if_finalized(job_id: str, job_dir: Path) -> None:
+        if is_note_review_pending(job_dir):
+            return
+        store = current_store()
+        state = store.get(job_id)
+        is_finalized = (
+            state.status == JobStatus.succeeded
+            if state is not None
+            else read_job_metadata(job_dir).get("status") == JobStatus.succeeded.value
+        )
+        if not is_finalized:
+            return
+        mark_note_review_pending(job_dir)
+        if state is not None:
+            store.update(
+                job_id,
+                status=JobStatus.awaiting_note_review,
+                stage=JobStage.awaiting_note_review,
+                step="已微调，待重新定稿",
+                progress=92,
+                error="",
+            )
 
     @router.get("/api/jobs/{job_id}/quality-report", response_model=QualityReport)
     def get_quality_report(job_id: str) -> QualityReport:
@@ -118,6 +142,7 @@ def create_review_router(
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            reopen_review_if_finalized(job_id, job_dir)
             invalidate_quality_report(job_dir)
             current_store().refresh_artifacts(job_id)
             return index
@@ -143,6 +168,7 @@ def create_review_router(
                 index = reject_frame_candidate(job_dir, candidate_id)
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+            reopen_review_if_finalized(job_id, job_dir)
             invalidate_quality_report(job_dir)
             current_store().refresh_artifacts(job_id)
             return index
@@ -266,6 +292,7 @@ def create_review_router(
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            reopen_review_if_finalized(job_id, job_dir)
             invalidate_quality_report(job_dir)
             current_store().refresh_artifacts(job_id)
             return draft

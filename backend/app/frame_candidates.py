@@ -33,6 +33,7 @@ TIME_RANGE_PATTERN = re.compile(r"`?(\d{2}:\d{2}:\d{2})\s+-\s+(\d{2}:\d{2}:\d{2}
 KEY_FRAME_PATTERN = re.compile(r"关键帧：`?(\d{2}:\d{2}:\d{2})`?：?(.+)?")
 HEADING_PATTERN = re.compile(r"^###\s+(.+?)\s*$")
 HASH_DUPLICATE_DISTANCE = 6
+CROSS_VIEW_HASH_DUPLICATE_DISTANCE = 5
 NEAR_DUPLICATE_WINDOW_SECONDS = 60
 HASH_BITS = 64
 VISUAL_COMPARISON = re.compile(r"(?:原图|效果|结果|对比|准确率|噪声|重[构建]|还原|图表|曲线|result|output|comparison)", re.IGNORECASE)
@@ -112,6 +113,7 @@ def build_frame_candidate_index(
     try:
         prior_frames: list[tuple[FrameCandidate, str]] = []
         content_hashes: dict[str, str] = {}
+        crop_hashes: dict[str, tuple[str, ...]] = {}
         relevance: dict[str, float] = {}
         reusable_note_frames = _reusable_note_frames(job_dir, note_text, note_draft)
         plans = _candidate_plans(
@@ -179,6 +181,7 @@ def build_frame_candidate_index(
                 hash_value, visual_quality = analyze_frame_candidate(output_path)
             content_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
             content_hashes[plan.candidate_id] = content_hash
+            crop_hashes[plan.candidate_id] = tuple(getattr(visual_quality, "slide_crop_hashes", ()) or ())
             relevance[plan.candidate_id] = plan.seed.relevance
             risk_flags = list(visual_quality.risk_flags)
             subtitle_excerpt = _subtitle_excerpt_around_time(transcript, actual_time)
@@ -214,7 +217,9 @@ def build_frame_candidate_index(
                 scene_sample_count=plan.stability.sample_count,
                 risk_flags=risk_flags,
             )
-            duplicate_of, similarity = _nearest_duplicate(candidate, content_hash, prior_frames)
+            duplicate_of, similarity = _nearest_duplicate(
+                candidate, content_hash, prior_frames, crop_hashes=crop_hashes,
+            )
             if duplicate_of:
                 candidate = candidate.model_copy(update={
                     "duplicate_of": duplicate_of,
@@ -224,7 +229,12 @@ def build_frame_candidate_index(
             candidates.append(candidate)
             prior_frames.append((candidate, content_hash))
         candidates = _select_default_candidates(
-            candidates, frame_limit, content_hashes, matched_only=matched_only, relevance=relevance,
+            candidates,
+            frame_limit,
+            content_hashes,
+            matched_only=matched_only,
+            relevance=relevance,
+            crop_hashes=crop_hashes,
         )
         result = FrameCandidateIndex(
             candidates=candidates,
@@ -272,7 +282,7 @@ def _frame_candidate_cache_key(
 ) -> dict:
     stat = video_path.stat()
     return {
-        "version": 10,
+        "version": 11,
         "video_size": stat.st_size,
         "video_mtime_ns": stat.st_mtime_ns,
         "note_hash": hashlib.sha256(note_text.encode("utf-8")).hexdigest(),
@@ -949,7 +959,10 @@ def _nearest_duplicate(
     candidate: FrameCandidate,
     content_hash: str,
     prior_frames: list[tuple[FrameCandidate, str]],
+    *,
+    crop_hashes: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str | None, float]:
+    cand_crops = crop_hashes.get(candidate.id, ()) if crop_hashes else ()
     for prior, prior_content_hash in prior_frames:
         if content_hash and content_hash == prior_content_hash:
             return prior.id, 1.0
@@ -959,6 +972,19 @@ def _nearest_duplicate(
                 return prior.id, round(1.0 - (distance / HASH_BITS), 2)
         elif distance <= HASH_DUPLICATE_DISTANCE and _same_slide_layout(candidate, prior):
             return prior.id, round(1.0 - (distance / HASH_BITS), 2)
+        if crop_hashes and _compatible_cross_view_slides(candidate, prior):
+            prior_crops = crop_hashes.get(prior.id, ())
+            cross_distances = [
+                _hamming_distance(crop_hash, prior.hash)
+                for crop_hash in cand_crops
+            ] + [
+                _hamming_distance(candidate.hash, crop_hash)
+                for crop_hash in prior_crops
+            ]
+            if cross_distances:
+                best_cross = min(cross_distances)
+                if best_cross <= CROSS_VIEW_HASH_DUPLICATE_DISTANCE:
+                    return prior.id, round(1.0 - (best_cross / HASH_BITS), 2)
     return None, 0.0
 
 
@@ -973,9 +999,20 @@ def _same_slide_layout(left: FrameCandidate, right: FrameCandidate) -> bool:
     )
 
 
+def _compatible_cross_view_slides(left: FrameCandidate, right: FrameCandidate) -> bool:
+    # Match an editor-mode slide (with sidebar/toolbar) against its full-screen slideshow view.
+    return (
+        left.bright_ratio is not None and right.bright_ratio is not None
+        and min(left.bright_ratio, right.bright_ratio) >= 0.45
+        and left.contrast is not None and right.contrast is not None
+        and abs(left.contrast - right.contrast) <= 0.05
+    )
+
+
 def _select_default_candidates(
     candidates: list[FrameCandidate], frame_limit: int, content_hashes: dict[str, str] | None = None,
     *, matched_only: bool = False, relevance: dict[str, float] | None = None,
+    crop_hashes: dict[str, tuple[str, ...]] | None = None,
 ) -> list[FrameCandidate]:
     selected_ids: set[str] = set()
     selected_chapters: set[int] = set()
@@ -1016,7 +1053,9 @@ def _select_default_candidates(
             if spacing > 0 and any(abs(candidate.time - existing.time) < spacing for existing, _ in selected_frames):
                 continue
             content_hash = fingerprints.get(candidate.id, "")
-            duplicate_id, _similarity = _nearest_duplicate(candidate, content_hash, selected_frames)
+            duplicate_id, _similarity = _nearest_duplicate(
+                candidate, content_hash, selected_frames, crop_hashes=crop_hashes,
+            )
             if duplicate_id:
                 continue
             selected_frames.append((candidate, content_hash))
@@ -1032,7 +1071,9 @@ def _select_default_candidates(
                 risk_flags=[flag for flag in candidate.risk_flags if flag != "duplicate_frame"],
             )
         elif not selected and not candidate.duplicate_of:
-            duplicate_id, similarity = _nearest_duplicate(candidate, fingerprints.get(candidate.id, ""), selected_frames)
+            duplicate_id, similarity = _nearest_duplicate(
+                candidate, fingerprints.get(candidate.id, ""), selected_frames, crop_hashes=crop_hashes,
+            )
             if duplicate_id:
                 updates.update(
                     duplicate_of=duplicate_id, similarity=similarity,

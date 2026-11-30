@@ -825,3 +825,37 @@ def test_capture_custom_frame_candidate_endpoint_adds_and_selects_frame(tmp_path
     assert custom[0]["chapter_index"] == 0
     assert custom[0]["reason"] == "手动微调截图"
 
+
+def test_cross_view_slide_deduplication_matches_editor_crop_to_fullscreen_slide() -> None:
+    from backend.app.frame_candidates import _select_default_candidates
+
+    edit_view = FrameCandidate(
+        id="vae-edit", chapter_index=8, time=5018, path="edit.jpg", reason="VAE Edit",
+        source="note_key_moment", hash="3f3f63c37fc1c100", similarity=0.0,
+        quality_score=0.658, bright_ratio=0.652, contrast=0.111,
+    )
+    fullscreen = FrameCandidate(
+        id="vae-full", chapter_index=15, time=8510, path="full.jpg", reason="VAE Full",
+        source="note_key_moment", hash="3f85d783ffc5813f", similarity=0.0,
+        quality_score=0.710, bright_ratio=0.760, contrast=0.121,
+    )
+    kl_formula = FrameCandidate(
+        id="kl-slide", chapter_index=13, time=7371, path="kl.jpg", reason="KL Formula",
+        source="note_key_moment", hash="27e7efbfef81c742", similarity=0.0,
+        quality_score=0.680, bright_ratio=0.855, contrast=0.076,
+    )
+    crop_hashes = {
+        "vae-edit": ("3f85d783ffc5813e",),  # 1-bit distance from vae-full's full-frame hash
+        "vae-full": ("efff1313ffff0101",),
+        "kl-slide": ("07ffef3fc701018f",),
+    }
+
+    result = _select_default_candidates([edit_view, kl_formula, fullscreen], 2, crop_hashes=crop_hashes)
+    selected = [frame.id for frame in result if frame.selected]
+
+    assert selected == ["kl-slide", "vae-full"]
+    edit_after = next(frame for frame in result if frame.id == "vae-edit")
+    assert edit_after.duplicate_of == "vae-full"
+    assert "duplicate_frame" in edit_after.risk_flags
+
+

@@ -575,3 +575,29 @@ def test_review_quality_reports_out_of_chapter_replay_times(tmp_path) -> None:
         assert "00:01:20 - 00:01:25" in misplaced[0].message
         assert "00:00:20" not in misplaced[0].message
         assert report.scores.evidence == 0.92
+
+
+def test_multi_chapter_evidence_scoring_scales_proportionally_for_long_courses() -> None:
+    from backend.app.review_quality import NoteSection, _score_report
+
+    sections = [
+        NoteSection(index=i, title=f"Ch {i}", start_time=i * 60, end_time=(i + 1) * 60, body="ok", image_paths=[], has_reference_times=True)
+        for i in range(16)
+    ]
+    chapters = [
+        ChapterQualityReport(
+            chapter_index=i, title=f"Ch {i}", start_time=i * 60, end_time=(i + 1) * 60,
+            transcript_chars=1000, note_chars=500, selected_frame_count=1, issues=[],
+        )
+        for i in range(16)
+    ]
+    issues = [
+        QualityIssue(severity="warning", type="unsupported_numeric_evidence", message="minor", chapter_index=2),
+        QualityIssue(severity="warning", type="unsupported_numeric_evidence", message="minor", chapter_index=9),
+        QualityIssue(severity="info", type="unsupported_technical_identifier", message="abbr", chapter_index=13),
+    ]
+
+    scores = _score_report(sections, chapters, issues)
+
+    assert scores.evidence >= 0.90
+

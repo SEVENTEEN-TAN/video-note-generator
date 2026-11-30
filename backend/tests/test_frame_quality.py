@@ -144,3 +144,22 @@ def test_analyze_frame_candidates_batches_multiple_paths_into_one_ffmpeg_decode(
     assert results[first][1].available is True
     assert results[second][1].available is True
 
+
+def test_white_formula_slide_gets_local_contrast_boost_and_slide_crop_hashes() -> None:
+    width, height = 96, 54
+    # Sparse dark formula lines centered on a clean white slide (high bright_ratio, low global std dev)
+    pixels = bytes(
+        20 if 18 <= row < 36 and row % 4 == 0 and 20 <= column < 76 and column % 3 == 0
+        else 252
+        for row in range(height)
+        for column in range(width)
+    )
+    quality = analyze_grayscale_pixels(pixels, width, height)
+
+    assert not quality.risk_flags
+    assert quality.bright_ratio is not None and quality.bright_ratio >= 0.85
+    assert quality.score >= 0.72
+    assert len(quality.slide_crop_hashes) == 2
+    assert all(len(h) == 16 for h in quality.slide_crop_hashes)
+
+

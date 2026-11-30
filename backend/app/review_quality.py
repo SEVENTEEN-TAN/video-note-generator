@@ -547,12 +547,20 @@ def _score_report(
         - min(0.6, visual_frame_risks * 0.2)
     )
     stability = _clamp01(1.0 - min(0.8, instability * 0.25))
+    number_penalty = min(
+        0.45,
+        (unsupported_numbers / chapter_count) * 0.45 if chapter_count > 3 else unsupported_numbers * 0.15,
+    )
+    identifier_penalty = min(
+        0.15,
+        (unsupported_identifiers / chapter_count) * 0.15 if chapter_count > 3 else unsupported_identifiers * 0.04,
+    )
     evidence = _clamp01(
         1.0
         - min(0.8, invalid_evidence * 0.4)
         - min(0.25, outside_chapter_quotes * 0.08)
-        - min(0.45, unsupported_numbers * 0.15)
-        - min(0.2, unsupported_identifiers * 0.05)
+        - number_penalty
+        - identifier_penalty
     )
     return QualityScores(
         coverage=coverage,
