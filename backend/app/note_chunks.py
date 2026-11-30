@@ -11,7 +11,9 @@ from .llm import (
     anchor_note_draft_to_segments,
     build_adjacent_transcript_context,
     build_chunk_prompt,
+    build_compact_segment_aliases,
     call_note_model,
+    expand_segment_aliases,
     generate_note_draft,
     reduce_note_drafts,
     _build_prior_context,
@@ -147,6 +149,7 @@ def regenerate_chunk_and_reduce(
     prior_context = _build_prior_context(prior_drafts)
 
     # Generate new draft for this chunk
+    canonical_to_alias, alias_to_canonical = build_compact_segment_aliases(target_chunk)
     chunk_prompt = build_chunk_prompt(
         config.original_filename,
         duration,
@@ -159,6 +162,7 @@ def regenerate_chunk_and_reduce(
         extras=config.extras,
         prior_context=prior_context,
         adjacent_context=adjacent_context,
+        segment_aliases=canonical_to_alias,
     )
     new_draft = call_note_model(
         config,
@@ -168,6 +172,7 @@ def regenerate_chunk_and_reduce(
         ],
         max_tokens=config.note_max_output_tokens,
     )
+    new_draft = expand_segment_aliases(new_draft, alias_to_canonical)
     new_draft = anchor_note_draft_to_segments(new_draft, target_chunk, duration)
     all_drafts = [
         new_draft if item.id == chunk_id else load_chunk_draft(job_dir, item.id)

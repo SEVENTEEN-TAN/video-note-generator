@@ -220,6 +220,7 @@ def update_review_draft_paragraph(
             frame_limit = review_frame_limit(job_dir, resolved)
             if other_count + len(selected_frame_ids) > frame_limit:
                 raise ValueError(f"关键帧上限为 {frame_limit} 张，请选择要替换的已选图片。")
+        body_changed = body.strip() != paragraph.body.strip()
         updated_paragraph = paragraph.model_copy(
             update={
                 "body": body.strip(),
@@ -227,13 +228,16 @@ def update_review_draft_paragraph(
                 "status": status,
             }
         )
-        updated_paragraphs.append(
-            _refresh_paragraph_claim_audit(
-                updated_paragraph,
-                _load_transcript(job_dir),
-                draft.source_transcript_sha256,
+        if body_changed or not paragraph.evidence_segment_ids:
+            updated_paragraphs.append(
+                _refresh_paragraph_claim_audit(
+                    updated_paragraph,
+                    _load_transcript(job_dir),
+                    draft.source_transcript_sha256,
+                )
             )
-        )
+        else:
+            updated_paragraphs.append(updated_paragraph)
     if not found:
         raise FileNotFoundError(f"Review paragraph not found: {paragraph_id}")
     updated = draft.model_copy(update={"paragraphs": updated_paragraphs})

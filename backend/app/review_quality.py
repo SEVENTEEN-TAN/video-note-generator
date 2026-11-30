@@ -390,7 +390,9 @@ def _append_candidate_visual_issues(
         if not selected:
             continue
         visual_flags = [flag for flag in candidate.risk_flags if flag in labels]
-        if EXPOSURE_FRAME_FLAGS.intersection(visual_flags):
+        if EXPOSURE_FRAME_FLAGS.intersection(visual_flags) and (
+            candidate.sharpness is None or candidate.contrast is None
+        ):
             export_paths = exported_frames_by_time.get(seconds_to_hhmmss(candidate.time), set())
             pixel_flags = _recheck_pixel_frame_flags(job_dir, candidate.path, export_paths)
             if pixel_flags is not None:

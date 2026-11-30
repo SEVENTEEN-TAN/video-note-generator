@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import random
 import re
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Literal
 
-from openai import BadRequestError, OpenAI, OpenAIError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    BadRequestError,
+    InternalServerError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+)
 
-from .ai_protocols import AIProtocolError, request_json_text
+from .ai_protocols import AIProtocolError, chat_thinking_kwargs, request_json_text
 from .models import (
     AIProtocol,
     Chapter,
@@ -58,7 +69,7 @@ def _is_content_policy_rejection(exc: BadRequestError) -> bool:
     return "content_policy_violation" in str(exc)
 
 
-def _is_response_format_unsupported(exc: BadRequestError) -> bool:
+def _is_unsupported_param_error(exc: BadRequestError, *param_names: str) -> bool:
     body = getattr(exc, "body", None)
     parts = [str(exc)]
     if isinstance(body, dict):
@@ -67,10 +78,41 @@ def _is_response_format_unsupported(exc: BadRequestError) -> bool:
             parts.extend(str(error.get(field) or "") for field in ("code", "message", "type"))
         parts.extend(str(body.get(field) or "") for field in ("code", "message", "type"))
     normalized = " ".join(parts).casefold()
-    return "response_format" in normalized and any(
+    return any(name.casefold() in normalized for name in param_names) and any(
         marker in normalized
         for marker in ("not support", "unsupported", "unknown parameter", "invalid parameter", "unrecognized")
     )
+
+
+def _is_response_format_unsupported(exc: BadRequestError) -> bool:
+    return _is_unsupported_param_error(exc, "response_format")
+
+
+def _retry_delay_seconds(exc: OpenAIError, retry_attempt: int) -> float:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        raw_retry_after = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_retry_after is not None:
+            try:
+                parsed = float(str(raw_retry_after).strip())
+                if parsed > 0:
+                    return min(parsed, 30.0)
+            except ValueError:
+                pass
+    base = 1.8 * (2 ** (retry_attempt - 1))
+    return min(25.0, base + random.uniform(0.2, 0.9))
+
+
+def _sleep_with_cancellation(seconds: float, is_cancelled: Callable[[], bool] | None) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if is_cancelled and is_cancelled():
+            raise LLMError("Note generation was cancelled.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
 
 
 def _log_note_api_error(debug_log: TaskDebugLog, debug_context: str, attempt: int, exc: OpenAIError) -> None:
@@ -89,8 +131,14 @@ def _log_note_api_error(debug_log: TaskDebugLog, debug_context: str, attempt: in
 
 MAX_SINGLE_PROMPT_CHARS = 24_000
 MAX_CHUNK_TRANSCRIPT_CHARS = 12_000
+MAX_OPTIMAL_MAP_CHUNK_TOKENS = 20_000
+MAX_OPTIMAL_MAP_CHUNK_SEGMENTS = 1_300
 MAX_REDUCE_PROMPT_CHARS = 24_000
 LARGE_TRANSCRIPT_GAP_SECONDS = 45
+NATURAL_BREAK_GAP_SECONDS = 2.5
+NATURAL_BREAK_MIN_FILL_RATIO = 0.78
+MAX_TRANSIENT_API_RETRIES = 4
+CONCURRENT_CHUNK_STAGGER_SECONDS = 0.45
 MIN_CHUNK_SEGMENTS_FOR_BINARY_RETRY = 6
 MAX_FALLBACK_LIST_ITEMS = 24
 MAX_COMPACT_MARKDOWN_LINES = 8
@@ -99,12 +147,15 @@ MAX_PRIOR_CONTEXT_CHARS = 4_000
 MAX_PRIOR_CONTEXT_TITLE_CHARS = 120
 NOTE_SYSTEM_PROMPT = (
     "You are a professional video content editor, course note writer, and knowledge management expert. "
-    "Ground course claims in the provided evidence. For technical topics, preserve the meaning of formulas, "
-    "including signs, units, and conditions. Check formulas against the stated definitions and objectives. "
+    "Ground course claims in the provided evidence. For technical topics, preserve the exact meaning of formulas "
+    "(using clean LaTeX like $...$), signs, units, dimensions, API names (in backticks), and conditions. "
+    "Check formulas against the stated definitions and objectives. "
     "If you can demonstrate a source error, label the correction and explain it briefly in the chapter detail. "
     "Preserve the actual implementation steps, and say when the lesson only outlines them. "
     "Label any essential, confidently known clarification as a supplement in the note language. "
     "Never present corrections, supplements, or missing code as content taught in the lesson. "
+    "Group closely related teaching steps into cohesive chapters (avoid tiny <2-minute stub chapters for greetings, "
+    "brief transitions, or short Q&A; fold them into the surrounding topic). "
     "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
 )
 NOTE_MODEL_TIMEOUT_SECONDS = 180.0
@@ -187,9 +238,16 @@ TIMESTAMP_FIELD_INSTRUCTION = (
 
 
 VISUAL_ANCHOR_INSTRUCTION = (
-    "Tie each key moment to a specific point in its chapter. "
-    "Prefer subtitle cues where a formula, diagram, completed code step, or result is being shown or explained. "
-    "Use the segment closest to that cue and name the learning point in the reason. "
+    "Tie each key moment to a specific teaching point in its chapter. "
+    "Strongly prioritize subtitle cues where high-value visual artifacts are shown or explained: "
+    "(1) mathematical formulas, loss functions, or derivations, "
+    "(2) architecture diagrams, flowcharts, or concept illustrations, "
+    "(3) experiment results, curves, or visual comparisons, "
+    "(4) core implementation code blocks or key API usages. "
+    "Avoid greetings, boilerplate imports, or pure verbal Q&A without visual content. "
+    "For live coding, choose the segment AFTER the teacher finishes writing the code block and begins explaining or running it "
+    "(not when they first open the file or start typing). "
+    "Use the segment closest to that completed cue and name the specific concept/formula/code in the reason. "
     "The transcript alone cannot verify the screen, so do not claim that a screenshot contains particular details. "
     "Leave chapters without useful visual cues unillustrated. Return an empty key_moments list if none qualify."
 )
@@ -238,6 +296,8 @@ def build_transcript_prompt(
     segments: list[TranscriptSegment],
     note_style: str = NoteStyle.detailed.value,
     extras: str = "",
+    *,
+    segment_aliases: dict[str, str] | None = None,
 ) -> str:
     language_instruction = {
         "zh": "Output the final note content in Simplified Chinese.",
@@ -246,13 +306,20 @@ def build_transcript_prompt(
     }[note_language]
     duration_text = seconds_to_hhmmss(duration or 0) if duration else "unknown"
     style_guidance = build_style_guidance(note_style, extras)
-    transcript_lines = render_transcript_lines(segments)
+    transcript_lines = render_prompt_transcript_lines(segments, segment_aliases=segment_aliases)
+    alias_hint = (
+        '\nCopy the exact short segment label shown in brackets (for example "S1", "S42") into '
+        "start_segment_id, end_segment_id, and segment_id ONLY. "
+        "Never write segment labels like S1 or (S12-S34) inside title, summary, bullets, detail, or reason."
+        if segment_aliases
+        else ""
+    )
     return f"""
 Video filename: {original_filename}
 Video duration: {duration_text}
 Target note language: {note_language}. {language_instruction}
 {style_guidance}
-Maximum candidate visual cues: {max(3, frame_limit)}
+Maximum candidate visual cues: {max(4, frame_limit)}
 
 Transcript with timestamps:
 {chr(10).join(transcript_lines)}
@@ -261,8 +328,8 @@ Create a professional video note grounded in the transcript.
 {VISUAL_ANCHOR_INSTRUCTION}
 Also estimate a sensible recommended_frame_count between 1 and {frame_limit}.
 Prefer fewer high-signal frames over repetitive frames.
-Keep key_moments length <= {frame_limit}.
-{TIMESTAMP_FIELD_INSTRUCTION}
+Keep key_moments length <= {max(4, frame_limit)}.
+{TIMESTAMP_FIELD_INSTRUCTION}{alias_hint}
 {NOTE_SCHEMA_DESCRIPTION}
 """.strip()
 
@@ -275,6 +342,119 @@ def render_transcript_line(segment: TranscriptSegment) -> str:
     return (
         f"[{transcript_segment_id(segment)}]"
         f"[{seconds_to_hhmmss(segment.start)} - {seconds_to_hhmmss(segment.end)}] {segment.text}"
+    )
+
+
+def build_compact_segment_aliases(segments: list[TranscriptSegment]) -> tuple[dict[str, str], dict[str, str]]:
+    """Build bidirectional compact aliases (canonical_id -> S1, S1 -> canonical_id)."""
+    canonical_to_alias: dict[str, str] = {}
+    alias_to_canonical: dict[str, str] = {}
+    for index, segment in enumerate(segments, start=1):
+        canonical_id = transcript_segment_id(segment)
+        if canonical_id in canonical_to_alias:
+            continue
+        alias = f"S{index}"
+        canonical_to_alias[canonical_id] = alias
+        alias_to_canonical[alias] = canonical_id
+    return canonical_to_alias, alias_to_canonical
+
+
+def render_compact_transcript_line(segment: TranscriptSegment, alias: str) -> str:
+    return f"[{alias} {seconds_to_hhmmss(segment.start)}] {segment.text}"
+
+
+def render_prompt_transcript_lines(
+    segments: list[TranscriptSegment],
+    *,
+    segment_aliases: dict[str, str] | None = None,
+) -> list[str]:
+    if not segment_aliases:
+        return render_transcript_lines(segments)
+    lines: list[str] = []
+    for segment in segments:
+        canonical_id = transcript_segment_id(segment)
+        alias = segment_aliases.get(canonical_id)
+        if alias:
+            lines.append(render_compact_transcript_line(segment, alias))
+        else:
+            lines.append(render_transcript_line(segment))
+    return lines
+
+
+def _resolve_segment_alias(value: str | None, alias_to_canonical: dict[str, str]) -> str | None:
+    if not value:
+        return value
+    cleaned = value.strip().strip("[]")
+    if cleaned in alias_to_canonical:
+        return alias_to_canonical[cleaned]
+    upper = cleaned.upper()
+    if upper in alias_to_canonical:
+        return alias_to_canonical[upper]
+    # Handle zero-padded aliases like S0001 -> S1
+    match = re.fullmatch(r"S0*([1-9]\d*)", upper)
+    if match:
+        normalized = f"S{match.group(1)}"
+        if normalized in alias_to_canonical:
+            return alias_to_canonical[normalized]
+    return value
+
+
+_STRAY_SEGMENT_ALIAS_REF = re.compile(
+    r"\s*[（(]\s*S\d{1,5}(?:\s*[-–—~～,，、]\s*S\d{1,5})*\s*[）)]"
+)
+
+
+def _strip_stray_alias_refs(text: str) -> str:
+    return _STRAY_SEGMENT_ALIAS_REF.sub("", text).strip()
+
+
+def expand_segment_aliases(draft: NoteDraft, alias_to_canonical: dict[str, str]) -> NoteDraft:
+    if not alias_to_canonical:
+        return draft
+    chapters = [
+        chapter.model_copy(
+            update={
+                "title": _strip_stray_alias_refs(chapter.title),
+                "bullets": [_strip_stray_alias_refs(bullet) for bullet in chapter.bullets],
+                "detail": _strip_stray_alias_refs(chapter.detail),
+                "start_segment_id": _resolve_segment_alias(chapter.start_segment_id, alias_to_canonical),
+                "end_segment_id": _resolve_segment_alias(chapter.end_segment_id, alias_to_canonical),
+            }
+        )
+        for chapter in draft.chapters
+    ]
+    key_moments = [
+        moment.model_copy(
+            update={
+                "reason": _strip_stray_alias_refs(moment.reason),
+                "segment_id": _resolve_segment_alias(moment.segment_id, alias_to_canonical),
+            }
+        )
+        for moment in draft.key_moments
+    ]
+    visual_anchors = (
+        [
+            moment.model_copy(
+                update={
+                    "reason": _strip_stray_alias_refs(moment.reason),
+                    "segment_id": _resolve_segment_alias(moment.segment_id, alias_to_canonical),
+                }
+            )
+            for moment in draft.visual_anchors
+        ]
+        if draft.visual_anchors is not None
+        else None
+    )
+    return draft.model_copy(
+        update={
+            "title": _strip_stray_alias_refs(draft.title),
+            "summary": _strip_stray_alias_refs(draft.summary),
+            "chapters": chapters,
+            "key_moments": key_moments,
+            "visual_anchors": visual_anchors,
+            "key_takeaways": [_strip_stray_alias_refs(item) for item in draft.key_takeaways],
+            "action_items": [_strip_stray_alias_refs(item) for item in draft.action_items],
+        }
     )
 
 
@@ -416,20 +596,34 @@ def chunk_segments(
     segments: list[TranscriptSegment],
     max_chars: int = MAX_CHUNK_TRANSCRIPT_CHARS,
     max_tokens: int | None = None,
+    *,
+    max_segments: int | None = None,
+    line_renderer: Callable[[TranscriptSegment], str] | None = None,
 ) -> list[list[TranscriptSegment]]:
+    render = line_renderer or render_transcript_line
     chunks: list[list[TranscriptSegment]] = []
     current: list[TranscriptSegment] = []
     current_chars = 0
     current_tokens = 0
     for segment in segments:
-        rendered_line = render_transcript_line(segment)
+        rendered_line = render(segment)
         line_chars = len(rendered_line) + 1
         line_tokens = estimate_prompt_tokens(rendered_line) + 1
-        has_large_gap = bool(current and segment.start - current[-1].end >= LARGE_TRANSCRIPT_GAP_SECONDS)
+        gap = (segment.start - current[-1].end) if current else 0.0
+        has_large_gap = bool(current and gap >= LARGE_TRANSCRIPT_GAP_SECONDS)
+        near_char_limit = current_chars >= max_chars * NATURAL_BREAK_MIN_FILL_RATIO
+        near_token_limit = max_tokens is not None and current_tokens >= max_tokens * NATURAL_BREAK_MIN_FILL_RATIO
+        near_segment_limit = max_segments is not None and len(current) >= max_segments * NATURAL_BREAK_MIN_FILL_RATIO
+        has_natural_break = bool(
+            current
+            and gap >= NATURAL_BREAK_GAP_SECONDS
+            and (near_char_limit or near_token_limit or near_segment_limit)
+        )
         would_exceed_chars = current_chars + line_chars > max_chars
         would_exceed_tokens = max_tokens is not None and current_tokens + line_tokens > max_tokens
-        would_exceed = bool(current and (would_exceed_chars or would_exceed_tokens))
-        if has_large_gap or would_exceed:
+        would_exceed_segments = max_segments is not None and len(current) >= max_segments
+        would_exceed = bool(current and (would_exceed_chars or would_exceed_tokens or would_exceed_segments))
+        if has_large_gap or has_natural_break or would_exceed:
             chunks.append(current)
             current = []
             current_chars = 0
@@ -439,6 +633,23 @@ def chunk_segments(
         current_tokens += line_tokens
     if current:
         chunks.append(current)
+    # Absorb a tiny trailing tail chunk into the preceding chunk when using soft optimal caps
+    if (
+        max_segments is not None
+        and len(chunks) >= 2
+        and len(chunks[-2]) >= max(5, int(max_segments * 0.5))
+        and len(chunks[-1]) <= max(1, int(max_segments * 0.15))
+        and (chunks[-1][0].start - chunks[-2][-1].end) < LARGE_TRANSCRIPT_GAP_SECONDS
+    ):
+        merged_chars = sum(len(render(seg)) + 1 for seg in chunks[-2]) + sum(len(render(seg)) + 1 for seg in chunks[-1])
+        merged_tokens = (
+            sum(estimate_prompt_tokens(render(seg)) + 1 for seg in chunks[-2])
+            + sum(estimate_prompt_tokens(render(seg)) + 1 for seg in chunks[-1])
+        )
+        within_chars = merged_chars <= max_chars
+        within_tokens = max_tokens is None or merged_tokens <= int(max_tokens * 1.15)
+        if within_chars and within_tokens:
+            chunks[-2].extend(chunks.pop())
     return chunks
 
 
@@ -640,6 +851,7 @@ def call_note_model(
     max_tokens: int | None = None,
     debug_log: TaskDebugLog | None = None,
     debug_context: str = "note",
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> NoteDraft:
     resolved_max_tokens = (
         min(max_tokens, config.note_max_output_tokens)
@@ -652,8 +864,15 @@ def call_note_model(
     last_error: Exception | None = None
     working_messages = list(messages)
     use_response_format = True
+    thinking_kwargs = chat_thinking_kwargs(
+        config.note_base_url,
+        config.note_model,
+        config.note_thinking_enabled,
+    )
     attempt_max_tokens = resolved_max_tokens
     for attempt in range(1, 3):
+        if is_cancelled and is_cancelled():
+            raise LLMError("Note generation was cancelled.")
         if debug_log:
             debug_log.event(
                 "note_model_call",
@@ -669,6 +888,7 @@ def call_note_model(
                 input_budget_tokens=note_input_budget_tokens(config),
                 thinking_disabled=not config.note_thinking_enabled,
             )
+        transient_retries = 0
         while True:
             request_kwargs = {
                 "model": config.note_model,
@@ -678,8 +898,7 @@ def call_note_model(
             }
             if use_response_format:
                 request_kwargs["response_format"] = {"type": "json_object"}
-            if not config.note_thinking_enabled:
-                request_kwargs["reasoning_effort"] = "none"
+            request_kwargs.update(thinking_kwargs)
             try:
                 response = client.chat.completions.create(**request_kwargs)
                 break
@@ -699,6 +918,32 @@ def call_note_model(
                             reason=str(exc),
                         )
                     continue
+                if "extra_body" in thinking_kwargs and _is_unsupported_param_error(exc, "thinking", "extra_body"):
+                    thinking_kwargs.pop("extra_body", None)
+                    continue
+                if "reasoning_effort" in thinking_kwargs and _is_unsupported_param_error(exc, "reasoning_effort"):
+                    thinking_kwargs.pop("reasoning_effort", None)
+                    continue
+                raise
+            except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as exc:
+                transient_retries += 1
+                if transient_retries <= MAX_TRANSIENT_API_RETRIES:
+                    delay = _retry_delay_seconds(exc, transient_retries)
+                    if debug_log:
+                        debug_log.event(
+                            "note_model_call",
+                            "rate_limit_retry" if isinstance(exc, RateLimitError) else "transient_api_retry",
+                            context=debug_context,
+                            attempt=attempt,
+                            retry=transient_retries,
+                            delay_seconds=round(delay, 2),
+                            exception_type=type(exc).__name__,
+                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                        )
+                    _sleep_with_cancellation(delay, is_cancelled)
+                    continue
+                if debug_log:
+                    _log_note_api_error(debug_log, debug_context, attempt, exc)
                 raise
             except OpenAIError as exc:
                 if debug_log:
@@ -859,22 +1104,43 @@ def call_json_model(config: NoteGenerationConfig, messages: list[dict], max_toke
         except Exception as exc:
             raise LLMError(f"Model returned invalid correction JSON: {exc}") from exc
     client = make_client(config.note_api_key, config.note_base_url)
-    request_kwargs = {
-        "model": config.note_model,
-        "messages": messages,
-        "response_format": {"type": "json_object"},
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
-    }
-    if not config.note_thinking_enabled:
-        request_kwargs["reasoning_effort"] = "none"
-    try:
-        response = client.chat.completions.create(**request_kwargs)
-    except BadRequestError as exc:
-        if not _is_response_format_unsupported(exc):
+    thinking_kwargs = chat_thinking_kwargs(
+        config.note_base_url,
+        config.note_model,
+        config.note_thinking_enabled,
+    )
+    use_response_format = True
+    transient_retries = 0
+    while True:
+        request_kwargs = {
+            "model": config.note_model,
+            "messages": messages,
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            **thinking_kwargs,
+        }
+        if use_response_format:
+            request_kwargs["response_format"] = {"type": "json_object"}
+        try:
+            response = client.chat.completions.create(**request_kwargs)
+            break
+        except BadRequestError as exc:
+            if use_response_format and _is_response_format_unsupported(exc):
+                use_response_format = False
+                continue
+            if "extra_body" in thinking_kwargs and _is_unsupported_param_error(exc, "thinking", "extra_body"):
+                thinking_kwargs.pop("extra_body", None)
+                continue
+            if "reasoning_effort" in thinking_kwargs and _is_unsupported_param_error(exc, "reasoning_effort"):
+                thinking_kwargs.pop("reasoning_effort", None)
+                continue
             raise
-        request_kwargs.pop("response_format", None)
-        response = client.chat.completions.create(**request_kwargs)
+        except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as exc:
+            transient_retries += 1
+            if transient_retries <= MAX_TRANSIENT_API_RETRIES:
+                _sleep_with_cancellation(_retry_delay_seconds(exc, transient_retries), None)
+                continue
+            raise
     text = response.choices[0].message.content or ""
     try:
         return extract_json(text)
@@ -889,6 +1155,7 @@ def generate_note_draft(
     debug_log: TaskDebugLog | None = None,
 ) -> NoteDraft:
     system_prompt = NOTE_SYSTEM_PROMPT
+    canonical_to_alias, alias_to_canonical = build_compact_segment_aliases(segments)
     user_prompt = build_transcript_prompt(
         config.original_filename,
         duration,
@@ -897,6 +1164,7 @@ def generate_note_draft(
         segments,
         note_style=config.note_style.value,
         extras=config.extras,
+        segment_aliases=canonical_to_alias,
     )
     prompt_tokens = estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(user_prompt)
     if prompt_tokens > note_input_budget_tokens(config):
@@ -918,6 +1186,7 @@ def generate_note_draft(
         )
     else:
         draft = call_note_model(config, messages, max_tokens=config.note_max_output_tokens)
+    draft = expand_segment_aliases(draft, alias_to_canonical)
     return anchor_note_draft_to_segments(draft, segments, duration)
 
 
@@ -946,12 +1215,27 @@ def generate_chunked_note_draft_with_chunks(
 ) -> tuple[NoteDraft, list[NoteChunkResult]]:
     """Return the final draft and every retry leaf with its source and status."""
     chunk_token_budget = note_chunk_transcript_budget_tokens(config)
-    chunks = chunk_segments(segments, max_chars=chunk_token_budget * 4, max_tokens=chunk_token_budget)
+    effective_chunk_tokens = min(chunk_token_budget, MAX_OPTIMAL_MAP_CHUNK_TOKENS)
+    canonical_to_alias, _global_alias_to_canonical = build_compact_segment_aliases(segments)
+
+    def compact_line(segment: TranscriptSegment) -> str:
+        alias = canonical_to_alias.get(transcript_segment_id(segment))
+        return render_compact_transcript_line(segment, alias) if alias else render_transcript_line(segment)
+
+    chunks = chunk_segments(
+        segments,
+        max_chars=effective_chunk_tokens * 4,
+        max_tokens=effective_chunk_tokens,
+        max_segments=MAX_OPTIMAL_MAP_CHUNK_SEGMENTS,
+        line_renderer=compact_line,
+    )
     def check_cancelled() -> None:
         if is_cancelled and is_cancelled():
             raise LLMError("Note generation was cancelled.")
 
-    def generate_chunk(index: int, prior_context: str) -> list[NoteChunkResult]:
+    def generate_chunk(index: int, prior_context: str, stagger_slot: int = 0) -> list[NoteChunkResult]:
+        if stagger_slot > 0:
+            _sleep_with_cancellation(stagger_slot * CONCURRENT_CHUNK_STAGGER_SECONDS, is_cancelled)
         try:
             with processing_resources.acquire(ProcessingResource.note_map, is_cancelled=is_cancelled):
                 check_cancelled()
@@ -971,15 +1255,15 @@ def generate_chunked_note_draft_with_chunks(
             raise LLMError("Note generation was cancelled.") from exc
 
     check_cancelled()
-    results = generate_chunk(0, "") if chunks else []
+    results = generate_chunk(0, "", 0)
     if len(chunks) > 1:
         with ThreadPoolExecutor(max_workers=NOTE_CHUNK_WORKERS) as pool:
             for start in range(1, len(chunks), NOTE_CHUNK_WORKERS):
                 check_cancelled()
                 prior_context = _build_prior_context([result.draft for result in results])
                 batch = [
-                    pool.submit(copy_context().run, generate_chunk, index, prior_context)
-                    for index in range(start, min(start + NOTE_CHUNK_WORKERS, len(chunks)))
+                    pool.submit(copy_context().run, generate_chunk, index, prior_context, slot)
+                    for slot, index in enumerate(range(start, min(start + NOTE_CHUNK_WORKERS, len(chunks))))
                 ]
                 for future in batch:
                     results.extend(future.result())
@@ -1054,7 +1338,10 @@ def _transcribe_note_chunk_with_retry(
     if debug_log:
         kwargs["debug_log"] = debug_log
         kwargs["debug_context"] = debug_context
+    if is_cancelled is not None and "is_cancelled" in inspect.signature(call_note_model).parameters:
+        kwargs["is_cancelled"] = is_cancelled
     try:
+        canonical_to_alias, alias_to_canonical = build_compact_segment_aliases(chunk)
         chunk_prompt = build_chunk_prompt(
             config.original_filename,
             duration,
@@ -1067,18 +1354,20 @@ def _transcribe_note_chunk_with_retry(
             extras=config.extras,
             prior_context=prior_context,
             adjacent_context=adjacent_context,
+            segment_aliases=canonical_to_alias,
+        )
+        raw_draft = call_note_model(
+            config,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": chunk_prompt},
+            ],
+            **kwargs,
         )
         return [
             NoteChunkResult(
                 segments=chunk,
-                draft=call_note_model(
-                    config,
-                    [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": chunk_prompt},
-                    ],
-                    **kwargs,
-                ),
+                draft=expand_segment_aliases(raw_draft, alias_to_canonical),
             )
         ]
     except LLMRequestError:
@@ -1221,10 +1510,12 @@ def reduce_note_drafts(
     system_prompt: str,
     debug_log: TaskDebugLog | None = None,
 ) -> NoteDraft:
-    reduce_prompt = build_reduce_prompt(config, duration, partials)
+    source_chapter_count = sum(len(draft.chapters) for draft in partials)
+    compact = source_chapter_count > 6
+    reduce_prompt = build_reduce_prompt(config, duration, partials, compact=compact)
     input_budget = note_input_budget_tokens(config)
-    compact = estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(reduce_prompt) > input_budget
-    if compact:
+    if not compact and estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(reduce_prompt) > input_budget:
+        compact = True
         reduce_prompt = build_reduce_prompt(config, duration, partials, compact=True)
     if estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(reduce_prompt) > input_budget:
         if debug_log:
@@ -1277,7 +1568,7 @@ def reduce_note_drafts(
             "chapters": source.chapters,
             "key_moments": source.key_moments,
             "recommended_frame_count": source.recommended_frame_count,
-            "markdown_body": source.markdown_body or reduced.markdown_body,
+            "markdown_body": reduced.markdown_body or source.markdown_body,
         })
     else:
         key_moments = {
@@ -1377,11 +1668,20 @@ def build_chunk_prompt(
     extras: str = "",
     prior_context: str = "",
     adjacent_context: str = "",
+    *,
+    segment_aliases: dict[str, str] | None = None,
 ) -> str:
-    transcript = "\n".join(render_transcript_lines(segments))
+    transcript = "\n".join(render_prompt_transcript_lines(segments, segment_aliases=segment_aliases))
     duration_text = seconds_to_hhmmss(duration or 0) if duration else "unknown"
     style_guidance = build_style_guidance(note_style, extras)
-    per_chunk_moments = max(3, frame_limit) if chunk_count == 1 else 3
+    per_chunk_moments = max(4, frame_limit) if chunk_count == 1 else max(4, min(8, frame_limit))
+    alias_hint = (
+        '\nCopy the exact short segment label shown in brackets (for example "S1", "S42") into '
+        "start_segment_id, end_segment_id, and segment_id ONLY. "
+        "Never write segment labels like S1 or (S12-S34) inside title, summary, bullets, detail, or reason."
+        if segment_aliases
+        else ""
+    )
     context_block = (
         f"\nPrior context (summaries, takeaways, and actions from earlier chunks):\n{prior_context}\n"
         if prior_context
@@ -1401,12 +1701,15 @@ Target note language: {note_language}
 {context_block}
 {adjacent_context_block}
 
-Create professional notes for only this transcript chunk, following the requested level of detail.
+Create professional, thorough notes for only this transcript chunk, following the requested level of detail.
+Organize this chunk into 2 to 4 cohesive, substantial thematic chapters (avoid splitting into many tiny 2-3 minute sub-chapters; fold brief greetings, quick Q&A, or minor transitions into the enclosing chapter).
+Write information-dense bullets and explanatory detail for every major teaching point (especially formulas in LaTeX, code APIs in backticks, parameter values, and concrete reasoning); do not over-compress long chapters.
+Leave markdown_body empty unless adding a brief, non-redundant labeled supplement or correction.
 Do not repeat content already covered in prior context. Build on it instead.
 Use adjacent context only to keep continuity. Base chapter boundaries, quotes, and visual cues on this chunk.
-Choose at most {per_chunk_moments} key moments.
+Choose at most {per_chunk_moments} key moments covering the distinct major chapters in this chunk.
 {VISUAL_ANCHOR_INSTRUCTION}
-{TIMESTAMP_FIELD_INSTRUCTION}
+{TIMESTAMP_FIELD_INSTRUCTION}{alias_hint}
 
 Transcript with timestamps:
 {transcript}
@@ -1439,6 +1742,7 @@ Remove duplicate points. Merge only adjacent chapters that teach the same topic.
 quotes, and visual cues together and preserve only the strongest cues.
 Cover the beginning, middle, and end. Preserve technical details and keep any labeled corrections or supplements
 distinct from source claims.
+To keep full chapter technical depth and exact verified timestamps while minimizing latency, return "chapters": [] and "key_moments": [] so verified chunk chapters and visual anchors are retained verbatim; focus your JSON output on a unified "title", cohesive "summary", deduplicated "key_takeaways" (5-10 items), concrete "action_items" (3-6 items), "recommended_frame_count", and a concise non-redundant "markdown_body" (use ### subheadings if needed, do not repeat chapter bullets).
 {TIMESTAMP_FIELD_INSTRUCTION}
 
 Partial notes JSON:

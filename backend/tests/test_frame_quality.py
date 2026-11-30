@@ -100,3 +100,47 @@ def test_bright_blank_slide_with_one_cursor_still_flags_white_frame() -> None:
 
     assert "white_frame" in quality.risk_flags
     assert quality.score == 0
+
+
+def test_white_slide_and_dark_ide_with_detail_avoid_exposure_balance_penalty() -> None:
+    width, height = 96, 54
+    for background, foreground in ((250, 20), (18, 220)):
+        pixels = bytes(
+            foreground if 8 <= row < 48 and row % 5 < 2 and 6 <= column < 90 and column % 4 < 2
+            else background
+            for row in range(height)
+            for column in range(width)
+        )
+        quality = analyze_grayscale_pixels(pixels, width, height)
+        assert not quality.risk_flags
+        assert quality.score >= 0.70
+
+
+def test_analyze_frame_candidates_batches_multiple_paths_into_one_ffmpeg_decode(tmp_path, monkeypatch) -> None:
+    from backend.app.frame_quality import analyze_frame_candidates
+
+    first = tmp_path / "a.jpg"
+    second = tmp_path / "b.jpg"
+    first.write_bytes(b"\xff\xd8\xff")
+    second.write_bytes(b"\xff\xd8\xff")
+    commands = []
+
+    tile_a = b"".join(bytes([0, 0, 0, 0, 255, 255, 255, 255]) + bytes([200] * 96) for _ in range(54))
+    tile_b = b"".join(bytes([255, 255, 255, 255, 0, 0, 0, 0]) + bytes([40] * 96) for _ in range(54))
+
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+        return type("Completed", (), {"returncode": 0, "stdout": tile_a + tile_b})()
+
+    monkeypatch.setattr("backend.app.frame_quality.require_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr("backend.app.frame_quality.subprocess.run", fake_run)
+
+    results = analyze_frame_candidates([first, second])
+
+    assert len(commands) == 1
+    assert str(first) in commands[0] and str(second) in commands[0]
+    assert results[first][0] == "0f0f0f0f0f0f0f0f"
+    assert results[second][0] == "f0f0f0f0f0f0f0f0"
+    assert results[first][1].available is True
+    assert results[second][1].available is True
+

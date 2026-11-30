@@ -373,6 +373,25 @@ export async function rejectFrameCandidate(
   return response.json();
 }
 
+export async function captureFrameCandidate(
+  jobId: string,
+  payload: { chapter_index: number; timestamp: number; reason?: string },
+  revision: JobRevisionGuard
+): Promise<FrameCandidateIndex> {
+  const response = await fetch(
+    `/api/jobs/${jobId}/frame-candidates/capture${mutationQuery(revision)}`,
+    {
+      body: JSON.stringify(payload),
+      headers: { "Content-Type": "application/json" },
+      method: "POST"
+    }
+  );
+  if (!response.ok) {
+    throw new Error(await readResponseError(response, "手动截取画面失败。"));
+  }
+  return response.json();
+}
+
 export async function fetchReviewDraft(
   jobId: string,
   versionId?: string,

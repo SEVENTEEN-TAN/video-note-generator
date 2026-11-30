@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 
-import { fetchJob, updateReviewDraftParagraph } from "./api";
+import { captureFrameCandidate, fetchJob, updateReviewDraftParagraph } from "./api";
 import type {
   FrameCandidateIndex,
   JobState,
@@ -17,11 +17,14 @@ type UseReviewWorkflowOptions = {
   refreshQualityReport: () => Promise<void>;
   reviewDraft: ReviewDraft | null;
   setFrameCandidateError: Dispatch<SetStateAction<string>>;
+  setFrameCandidateIndex: Dispatch<SetStateAction<FrameCandidateIndex | null>>;
   setJob: Dispatch<SetStateAction<JobState | null>>;
   setReviewDraft: Dispatch<SetStateAction<ReviewDraft | null>>;
 };
 
 type ReviewWorkflow = {
+  captureCustomFrame: (chapterIndex: number, timestamp: number, reason?: string) => Promise<void>;
+  capturingChapterIndex: number | null;
   closeFrameReview: () => void;
   isFrameReviewOpen: boolean;
   openFrameReview: () => void;
@@ -46,10 +49,12 @@ export function useReviewWorkflow({
   refreshQualityReport,
   reviewDraft,
   setFrameCandidateError,
+  setFrameCandidateIndex,
   setJob,
   setReviewDraft
 }: UseReviewWorkflowOptions): ReviewWorkflow {
   const [reviewDraftSavingId, setReviewDraftSavingId] = useState("");
+  const [capturingChapterIndex, setCapturingChapterIndex] = useState<number | null>(null);
   const [isFrameReviewOpen, setIsFrameReviewOpen] = useState(false);
   const activeJobIdRef = useRef(job?.job_id ?? "");
   const operationEpochRef = useRef(0);
@@ -58,6 +63,7 @@ export function useReviewWorkflow({
   const resetReviewWorkflow = useCallback(() => {
     operationEpochRef.current += 1;
     setReviewDraftSavingId("");
+    setCapturingChapterIndex(null);
     setIsFrameReviewOpen(false);
   }, []);
 
@@ -179,10 +185,45 @@ export function useReviewWorkflow({
     }
   }
 
+  async function handleCaptureCustomFrame(chapterIndex: number, timestamp: number, reason?: string) {
+    if (!job?.job_id) {
+      return;
+    }
+    const requestJobId = job.job_id;
+    const requestEpoch = operationEpochRef.current;
+    setCapturingChapterIndex(chapterIndex);
+    setFrameCandidateError("");
+    try {
+      const updatedIndex = await captureFrameCandidate(
+        requestJobId,
+        { chapter_index: chapterIndex, timestamp: Math.max(0, timestamp), reason },
+        job
+      );
+      if (!isCurrentRequest(requestJobId, requestEpoch)) {
+        return;
+      }
+      setFrameCandidateIndex(updatedIndex);
+      const nextJob = await fetchJob(requestJobId);
+      if (isCurrentRequest(requestJobId, requestEpoch)) {
+        setJob((current) => (current?.job_id === requestJobId ? nextJob : current));
+      }
+    } catch (error) {
+      if (isCurrentRequest(requestJobId, requestEpoch)) {
+        setFrameCandidateError(error instanceof Error ? error.message : "手动截取画面失败。");
+      }
+    } finally {
+      if (isCurrentRequest(requestJobId, requestEpoch)) {
+        setCapturingChapterIndex(null);
+      }
+    }
+  }
+
   const openFrameReview = () => { void handleManualReview(); };
   const closeFrameReview = useCallback(() => setIsFrameReviewOpen(false), []);
 
   return {
+    captureCustomFrame: handleCaptureCustomFrame,
+    capturingChapterIndex,
     closeFrameReview,
     isFrameReviewOpen,
     openFrameReview,

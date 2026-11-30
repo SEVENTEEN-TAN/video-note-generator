@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .atomic_io import atomic_write_text
-from .ffmpeg_tools import extract_frame
+from .ffmpeg_tools import extract_frame, extract_frames
 from .frame_selection import select_key_frame_moments
 from .llm import generate_note_draft
 from .markdown import render_note_markdown
@@ -364,6 +364,22 @@ def create_note_version_from_draft(
             if version_draft.visual_anchors else []
         )
         reusable_frames = _existing_version_frames(job_dir)
+        batched_times: dict[Path, float] = {}
+        if is_cancelled is not None and "is_cancelled" in inspect.signature(extract_frame).parameters:
+            batch_requests: list[tuple[Path, float]] = []
+            for index, moment in enumerate(selected_moments, start=1):
+                destination = temporary_dir / f"frames/frame_{index:03d}.jpg"
+                reusable = reusable_frames.get(round(moment.time, 3))
+                if reusable is not None and reusable.exists():
+                    continue
+                batch_requests.append((destination, moment.time))
+            if batch_requests:
+                batched_times = extract_frames(
+                    video_path,
+                    batch_requests,
+                    duration,
+                    is_cancelled=is_cancelled,
+                )
         for index, moment in enumerate(selected_moments, start=1):
             if is_cancelled and is_cancelled():
                 raise RuntimeError("Note frame extraction was cancelled.")
@@ -373,6 +389,8 @@ def create_note_version_from_draft(
             if reusable is not None and reusable.exists():
                 _materialize_version_frame(reusable, destination)
                 actual_time = moment.time
+            elif destination in batched_times:
+                actual_time = batched_times[destination]
             else:
                 actual_time = _extract_frame_with_cancellation(
                     video_path,

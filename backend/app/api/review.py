@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException
 
 from ..frame_candidates import (
     build_frame_candidate_index,
+    capture_custom_frame_candidate,
     load_frame_candidate_index,
     reject_frame_candidate,
     review_frame_limit,
@@ -17,6 +18,7 @@ from ..frame_candidates import (
 from ..job_paths import InvalidJobIdError, JobDirectoryNotFoundError, read_job_metadata, resolve_job_dir
 from ..job_store import JobStore
 from ..models import (
+    CustomFrameCaptureRequest,
     FrameCandidateIndex,
     JobPublicState,
     JobStage,
@@ -142,6 +144,42 @@ def create_review_router(
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             invalidate_quality_report(job_dir)
+            current_store().refresh_artifacts(job_id)
+            return index
+
+    @router.post(
+        "/api/jobs/{job_id}/frame-candidates/capture",
+        response_model=FrameCandidateIndex,
+    )
+    def capture_job_frame_candidate(
+        job_id: str,
+        payload: CustomFrameCaptureRequest,
+        expected_state_revision: int | None = None,
+        expected_artifact_revision: str | None = None,
+    ) -> FrameCandidateIndex:
+        with job_mutation(job_id):
+            require_expected_job_revisions(
+                job_id,
+                expected_state_revision=expected_state_revision,
+                expected_artifact_revision=expected_artifact_revision,
+            )
+            job_dir = writable_review_dir(job_id)
+            try:
+                video_path = find_source_video(job_dir)
+                metadata = read_job_metadata(job_dir)
+                duration = metadata.get("duration_seconds")
+                index, _created = capture_custom_frame_candidate(
+                    job_dir,
+                    video_path,
+                    chapter_index=payload.chapter_index,
+                    timestamp=payload.timestamp,
+                    duration=float(duration) if duration is not None else None,
+                    reason=payload.reason,
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             current_store().refresh_artifacts(job_id)
             return index
 

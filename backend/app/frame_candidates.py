@@ -13,12 +13,14 @@ from uuid import uuid4
 
 from .atomic_io import atomic_replace_directory, atomic_write_json, atomic_write_text
 from .ffmpeg_tools import extract_frame, extract_frames
-from .frame_quality import analyze_frame_candidate
+from .frame_quality import analyze_frame_candidate, analyze_frame_candidates
 from .frame_stability import (
     FrameStabilityRequest,
     FrameStabilitySelection,
     select_stable_frame_times,
 )
+
+_DEFAULT_ANALYZE_FRAME_CANDIDATE = analyze_frame_candidate
 from .job_paths import read_job_metadata
 from .models import FrameCandidate, FrameCandidateChapterContext, FrameCandidateIndex, NoteDraft, TranscriptPayload
 from .note_versions import get_note_version, load_note_version_draft, load_note_version_index
@@ -36,6 +38,10 @@ HASH_BITS = 64
 VISUAL_COMPARISON = re.compile(r"(?:原图|效果|结果|对比|准确率|噪声|重[构建]|还原|图表|曲线|result|output|comparison)", re.IGNORECASE)
 VISUAL_REFERENCE = re.compile(r"(?:这[张幅]图|第[一二三四两1234][行列]|(?:中间|上面|下面|最后)(?:这?一)?[行列]|左右两边|图中|显示|展示|show|plot)", re.IGNORECASE)
 CODE_DEMONSTRATION = re.compile(r"(?:加[一两]行|这[一几]?行代码|这里.{0,8}(?:改成|替换)|add a line|replace this line)", re.IGNORECASE)
+FORMULA_VISUAL_CUE = re.compile(r"(?:公式|散度|损失函数|目标函数|推导|方程|KL|ELBO|MSE|BCE|交叉熵|正则|重参数|formula|equation|loss|divergence)", re.IGNORECASE)
+DIAGRAM_VISUAL_CUE = re.compile(r"(?:结构图|流程图|架构图|原理图|示意图|框图|网络结构|潜[在空]间|encoder|decoder|diagram|flowchart|architecture|pipeline)", re.IGNORECASE)
+CORE_CODE_VISUAL_CUE = re.compile(r"(?:核心代码|关键代码|代码实现|ImageFolder|DataLoader|Sequential|requires_grad|named_parameters|forward|def |class )", re.IGNORECASE)
+LOW_VALUE_VISUAL_CUE = re.compile(r"(?:开场|调试声音|上次课回顾|答疑|提问|预告|引子|环境搭建|导入模块|greeting|intro|q&a|recap)", re.IGNORECASE)
 UNSUITABLE_DEFAULT_FRAME_FLAGS = {
     "black_frame", "white_frame", "transition_frame", "outside_chapter", "anchor_mismatch",
 }
@@ -136,6 +142,7 @@ def build_frame_candidate_index(
                 duration,
                 is_cancelled=is_cancelled,
             )
+        materialized_plans: list[tuple[CandidatePlan, str, Path, float]] = []
         for plan in plans:
             if is_cancelled and is_cancelled():
                 raise RuntimeError("Frame candidate extraction was cancelled.")
@@ -159,7 +166,17 @@ def build_frame_candidate_index(
                     duration,
                     is_cancelled,
                 )
-            hash_value, visual_quality = analyze_frame_candidate(output_path)
+            materialized_plans.append((plan, rel_path, output_path, actual_time))
+
+        batched_quality: dict[Path, tuple[str, object]] = {}
+        if analyze_frame_candidate is _DEFAULT_ANALYZE_FRAME_CANDIDATE and materialized_plans:
+            batched_quality = analyze_frame_candidates([item[2] for item in materialized_plans])
+
+        for plan, rel_path, output_path, actual_time in materialized_plans:
+            if output_path in batched_quality:
+                hash_value, visual_quality = batched_quality[output_path]
+            else:
+                hash_value, visual_quality = analyze_frame_candidate(output_path)
             content_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
             content_hashes[plan.candidate_id] = content_hash
             relevance[plan.candidate_id] = plan.seed.relevance
@@ -255,7 +272,7 @@ def _frame_candidate_cache_key(
 ) -> dict:
     stat = video_path.stat()
     return {
-        "version": 9,
+        "version": 10,
         "video_size": stat.st_size,
         "video_mtime_ns": stat.st_mtime_ns,
         "note_hash": hashlib.sha256(note_text.encode("utf-8")).hexdigest(),
@@ -441,6 +458,78 @@ def reject_frame_candidate(job_dir: Path, candidate_id: str) -> FrameCandidateIn
     return new_index
 
 
+def capture_custom_frame_candidate(
+    job_dir: Path,
+    video_path: Path,
+    *,
+    chapter_index: int,
+    timestamp: float,
+    duration: float | None,
+    reason: str = "",
+) -> tuple[FrameCandidateIndex, FrameCandidate]:
+    """Extract and append a user-requested timestamp candidate for fast manual replacement."""
+    index = _require_frame_candidate_index(job_dir)
+    existing_ids = {candidate.id for candidate in index.candidates}
+    chapter_number = chapter_index + 1
+    next_number = 1
+    while f"chapter_{chapter_number:03d}_custom_{next_number:03d}" in existing_ids:
+        next_number += 1
+    candidate_id = f"chapter_{chapter_number:03d}_custom_{next_number:03d}"
+    relative_frame = Path(f"chapter_{chapter_number:03d}") / f"custom_{next_number:03d}.jpg"
+    rel_path = (Path("review") / "frame_candidates" / relative_frame).as_posix()
+    output_path = job_dir / rel_path
+    actual_time = extract_frame(video_path, output_path, max(0.0, float(timestamp)), duration)
+    hash_value, visual_quality = analyze_frame_candidate(output_path)
+    transcript = _load_transcript(job_dir)
+    subtitle_excerpt = _subtitle_excerpt_around_time(transcript, actual_time)
+    chapter_context = next(
+        (ctx for ctx in index.chapter_contexts if ctx.chapter_index == chapter_index),
+        None,
+    )
+    resolved_reason = reason.strip() or (
+        f"手动微调截取：{chapter_context.title}" if chapter_context else "手动截取画面"
+    )
+    risk_flags = list(visual_quality.risk_flags)
+    if (
+        chapter_context is not None
+        and chapter_context.end_time > chapter_context.start_time
+        and not (chapter_context.start_time <= actual_time <= chapter_context.end_time)
+    ):
+        risk_flags.append("outside_chapter")
+    new_candidate = FrameCandidate(
+        id=candidate_id,
+        chapter_index=chapter_index,
+        time=actual_time,
+        anchor_time=float(timestamp),
+        time_offset=round(actual_time - float(timestamp), 3),
+        path=rel_path,
+        reason=resolved_reason,
+        note_excerpt=resolved_reason,
+        subtitle_excerpt=subtitle_excerpt,
+        source="note_key_moment",
+        hash=hash_value,
+        similarity=0.0,
+        quality_score=visual_quality.score,
+        brightness=visual_quality.brightness,
+        contrast=visual_quality.contrast,
+        sharpness=visual_quality.sharpness,
+        dark_ratio=visual_quality.dark_ratio,
+        bright_ratio=visual_quality.bright_ratio,
+        stability_score=1.0,
+        transition_score=0.0,
+        scene_sample_count=0,
+        risk_flags=risk_flags,
+        selected=False,
+        rejected=False,
+    )
+    new_index = FrameCandidateIndex(
+        candidates=[*index.candidates, new_candidate],
+        chapter_contexts=index.chapter_contexts,
+    )
+    write_frame_candidate_index(job_dir, new_index)
+    return new_index, new_candidate
+
+
 def _candidate_chapters(
     note_text: str,
     note_draft: NoteDraft | None,
@@ -566,7 +655,11 @@ def _candidate_seeds(
     seeds: list[CandidateSeed] = [
         CandidateSeed(
             time=time, reason=reason or f"Key frame: {chapter.title}", source="note_key_moment",
-            relevance=_title_match(chapter.title, reason) if transcript is not None else 0.0,
+            relevance=(
+                _title_match(chapter.title, reason) + _pedagogical_visual_bonus(chapter.title, reason)
+                if transcript is not None
+                else 0.0
+            ),
         )
         for time, reason in chapter.key_times
     ]
@@ -611,6 +704,22 @@ def _candidate_seeds(
     return unique
 
 
+def _pedagogical_visual_bonus(title: str, reason: str) -> float:
+    combined = f"{title} {reason}"
+    bonus = 0.0
+    if FORMULA_VISUAL_CUE.search(combined):
+        bonus = max(bonus, 0.22)
+    if DIAGRAM_VISUAL_CUE.search(combined):
+        bonus = max(bonus, 0.19)
+    if VISUAL_COMPARISON.search(reason):
+        bonus = max(bonus, 0.17)
+    if CORE_CODE_VISUAL_CUE.search(combined):
+        bonus = max(bonus, 0.14)
+    if LOW_VALUE_VISUAL_CUE.search(title) and bonus == 0.0:
+        bonus -= 0.16
+    return bonus
+
+
 def _title_match(title: str, reason: str) -> float:
     compact = re.sub(r"[\W_]", "", reason.casefold())
     words = re.findall(r"[a-z][a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", title.casefold())
@@ -630,12 +739,16 @@ def _quote_frame_seeds(chapter: CandidateChapter, transcript: TranscriptPayload)
         progress = (start - chapter.start_time) / max(1.0, chapter.end_time - chapter.start_time)
         if VISUAL_COMPARISON.search(text) and VISUAL_REFERENCE.search(text):
             reason, relevance = "实验结果对照", 0.48
+        elif FORMULA_VISUAL_CUE.search(text) and (VISUAL_REFERENCE.search(text) or FORMULA_VISUAL_CUE.search(chapter.title)):
+            reason, relevance = f"{chapter.title} 核心公式", 0.34
+        elif DIAGRAM_VISUAL_CUE.search(text) and VISUAL_REFERENCE.search(text):
+            reason, relevance = f"{chapter.title} 原理结构图", 0.30
         elif CODE_DEMONSTRATION.search(text):
             reason, relevance = "代码改动位置", 0.20
         elif mentioned_api:
-            reason, relevance = f"{mentioned_api} 代码讲解", 0.09 + 0.08 * progress
+            reason, relevance = f"{mentioned_api} 代码讲解", 0.14 + 0.08 * progress
         elif not chapter.key_times and any(name.replace("_", "") in compact_text for name in code_names):
-            reason, relevance = "代码讲解", 0.10 + 0.08 * progress
+            reason, relevance = "代码讲解", 0.12 + 0.08 * progress
         else:
             continue
         seeds.append(CandidateSeed(
@@ -673,6 +786,11 @@ def _chapter_contexts(
 
 
 def _with_chapter_contexts(job_dir: Path, index: FrameCandidateIndex) -> FrameCandidateIndex:
+    if index.chapter_contexts:
+        context_chapters = {ctx.chapter_index for ctx in index.chapter_contexts}
+        candidate_chapters = {candidate.chapter_index for candidate in index.candidates}
+        if candidate_chapters.issubset(context_chapters):
+            return index
     chapters = _chapters_for_existing_index(job_dir, index)
     if not chapters:
         return index
@@ -682,6 +800,8 @@ def _with_chapter_contexts(job_dir: Path, index: FrameCandidateIndex) -> FrameCa
 
 
 def _with_candidate_references(job_dir: Path, index: FrameCandidateIndex) -> FrameCandidateIndex:
+    if all(candidate.note_excerpt and candidate.subtitle_excerpt for candidate in index.candidates):
+        return index
     transcript = _load_transcript(job_dir)
     candidates: list[FrameCandidate] = []
     changed = False
@@ -837,8 +957,8 @@ def _nearest_duplicate(
         if abs(candidate.time - prior.time) <= NEAR_DUPLICATE_WINDOW_SECONDS:
             if distance <= HASH_DUPLICATE_DISTANCE:
                 return prior.id, round(1.0 - (distance / HASH_BITS), 2)
-        elif distance == 0 and _same_slide_layout(candidate, prior):
-            return prior.id, 1.0
+        elif distance <= HASH_DUPLICATE_DISTANCE and _same_slide_layout(candidate, prior):
+            return prior.id, round(1.0 - (distance / HASH_BITS), 2)
     return None, 0.0
 
 
@@ -871,23 +991,37 @@ def _select_default_candidates(
             _candidate_selection_rank(candidate) + relevance.get(candidate.id, 0.0),
         )
 
-    for candidate in sorted(candidates, key=rank, reverse=True):
-        if len(selected_ids) >= frame_limit:
-            break
-        if (
-            candidate.rejected or candidate.chapter_index in selected_chapters
-            or UNSUITABLE_DEFAULT_FRAME_FLAGS.intersection(candidate.risk_flags)
-        ):
-            continue
-        if matched_only and candidate.source != "note_key_moment":
-            continue
-        content_hash = fingerprints.get(candidate.id, "")
-        duplicate_id, _similarity = _nearest_duplicate(candidate, content_hash, selected_frames)
-        if duplicate_id:
-            continue
-        selected_frames.append((candidate, content_hash))
-        selected_ids.add(candidate.id)
-        selected_chapters.add(candidate.chapter_index)
+    ranked_candidates = sorted(candidates, key=rank, reverse=True)
+    times = [candidate.time for candidate in candidates]
+    video_span = (max(times) - min(times)) if len(times) >= 2 else 0.0
+    min_spacing = (
+        min(360.0, video_span / max(frame_limit * 2.1, 1.0))
+        if video_span >= 600.0 and frame_limit >= 3
+        else 0.0
+    )
+
+    for spacing in (min_spacing, 0.0) if min_spacing > 0 else (0.0,):
+        for candidate in ranked_candidates:
+            if len(selected_ids) >= frame_limit:
+                break
+            if (
+                candidate.id in selected_ids
+                or candidate.rejected
+                or candidate.chapter_index in selected_chapters
+                or UNSUITABLE_DEFAULT_FRAME_FLAGS.intersection(candidate.risk_flags)
+            ):
+                continue
+            if matched_only and candidate.source != "note_key_moment":
+                continue
+            if spacing > 0 and any(abs(candidate.time - existing.time) < spacing for existing, _ in selected_frames):
+                continue
+            content_hash = fingerprints.get(candidate.id, "")
+            duplicate_id, _similarity = _nearest_duplicate(candidate, content_hash, selected_frames)
+            if duplicate_id:
+                continue
+            selected_frames.append((candidate, content_hash))
+            selected_ids.add(candidate.id)
+            selected_chapters.add(candidate.chapter_index)
     result: list[FrameCandidate] = []
     for candidate in candidates:
         selected = candidate.id in selected_ids

@@ -635,7 +635,7 @@ def test_generate_chunked_note_draft_falls_back_when_one_chunk_model_call_fails(
         )
 
     monkeypatch.setattr(llm, "call_note_model", fake_call_note_model)
-    monkeypatch.setattr(llm, "note_chunk_transcript_budget_tokens", lambda _config: 20)
+    monkeypatch.setattr(llm, "note_chunk_transcript_budget_tokens", lambda _config: 12)
 
     segments = [
         TranscriptSegment(start=0, end=1, text="first chunk content"),
@@ -681,7 +681,7 @@ def test_chunked_note_generation_carries_prior_takeaways_and_actions(tmp_path, m
         raise AssertionError(f"unexpected context {context}")
 
     monkeypatch.setattr(llm, "call_note_model", fake_call_note_model)
-    monkeypatch.setattr(llm, "note_chunk_transcript_budget_tokens", lambda _config: 20)
+    monkeypatch.setattr(llm, "note_chunk_transcript_budget_tokens", lambda _config: 12)
 
     segments = [
         TranscriptSegment(start=0, end=1, text="first chunk content"),
@@ -1222,3 +1222,144 @@ def test_generate_chunked_note_draft_skips_after_minimum_size(tmp_path, monkeypa
     log_text = (tmp_path / "debug.log").read_text(encoding="utf-8")
     assert "fallback_to_skipped_chunk" in log_text
     assert "binary_split_retry" not in log_text
+
+
+def test_bigmodel_thinking_disabled_passes_zhipu_extra_body() -> None:
+    from backend.app.ai_protocols import chat_thinking_kwargs
+
+    bigmodel = chat_thinking_kwargs("https://open.bigmodel.cn/api/coding/paas/v4", "glm-5.4", False)
+    assert bigmodel["reasoning_effort"] == "none"
+    assert bigmodel["extra_body"] == {"thinking": {"type": "disabled"}}
+
+    openai = chat_thinking_kwargs("https://api.openai.com/v1", "gpt-5.4", False)
+    assert openai == {"reasoning_effort": "none"}
+    assert chat_thinking_kwargs("https://open.bigmodel.cn/api/coding/paas/v4", "glm-5.4", True) == {}
+
+
+def test_compact_segment_aliases_roundtrip_and_strip_stray_prose_refs() -> None:
+    segments = [
+        TranscriptSegment(start=10, end=14, text="介绍自编码器结构"),
+        TranscriptSegment(start=14, end=18, text="展示损失函数推导"),
+    ]
+    canonical_to_alias, alias_to_canonical = llm.build_compact_segment_aliases(segments)
+    canonical_0 = llm.transcript_segment_id(segments[0])
+    canonical_1 = llm.transcript_segment_id(segments[1])
+    assert canonical_to_alias[canonical_0] == "S1"
+    assert canonical_to_alias[canonical_1] == "S2"
+
+    prompt = build_transcript_prompt(
+        "lesson.mp4",
+        20.0,
+        "zh",
+        4,
+        segments,
+        segment_aliases=canonical_to_alias,
+    )
+    assert "[S1 00:00:10] 介绍自编码器结构" in prompt
+    assert canonical_0 not in prompt
+
+    draft = NoteDraft(
+        title="课程笔记（S1-S2）",
+        summary="核心内容总结 (S1, S2)。",
+        chapters=[
+            Chapter(
+                title="自编码器原理 (S1-S2)",
+                start_time=10,
+                end_time=18,
+                start_segment_id="S1",
+                end_segment_id="S2",
+                bullets=["推导过程（S2）", "保留非别名符号 (S123456)"],
+                detail="详细说明（S1-S2，S2）与实现。",
+            )
+        ],
+        key_moments=[KeyMoment(time=16, segment_id="S2", reason="损失函数公式 (S2)", chapter_index=0)],
+        key_takeaways=["关键结论（S1）"],
+        action_items=["复现代码 (S2)"],
+    )
+
+    expanded = llm.expand_segment_aliases(draft, alias_to_canonical)
+    assert expanded.title == "课程笔记"
+    assert expanded.summary == "核心内容总结。"
+    assert expanded.chapters[0].title == "自编码器原理"
+    assert expanded.chapters[0].start_segment_id == canonical_0
+    assert expanded.chapters[0].end_segment_id == canonical_1
+    assert expanded.chapters[0].bullets[0] == "推导过程"
+    assert "(S123456)" in expanded.chapters[0].bullets[1]
+    assert "S1" not in expanded.chapters[0].detail
+    assert expanded.key_moments[0].segment_id == canonical_1
+    assert expanded.key_moments[0].reason == "损失函数公式"
+    assert expanded.key_takeaways == ["关键结论"]
+    assert expanded.action_items == ["复现代码"]
+
+
+def test_chunk_segments_absorbs_tiny_trailing_tail_chunk() -> None:
+    segments = [
+        TranscriptSegment(start=index * 2, end=index * 2 + 1, text=f"seg {index}")
+        for index in range(22)
+    ]
+
+    chunks = chunk_segments(segments, max_chars=20000, max_tokens=20000, max_segments=20)
+
+    assert len(chunks) == 1
+    assert len(chunks[0]) == 22
+
+
+def test_call_note_model_retries_transient_rate_limit_with_backoff(monkeypatch) -> None:
+    import httpx
+    from openai import RateLimitError
+
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    class FakeCompletions:
+        def create(self, **_kwargs):
+            attempts["count"] += 1
+            if attempts["count"] < 3:
+                response = httpx.Response(
+                    429,
+                    headers={"Retry-After": "0.1"},
+                    request=httpx.Request("POST", "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"),
+                )
+                raise RateLimitError("rate limited", response=response, body={"error": {"code": "1302"}})
+            return type(
+                "Resp",
+                (),
+                {
+                    "choices": [
+                        type(
+                            "Choice",
+                            (),
+                            {
+                                "message": type(
+                                    "Msg",
+                                    (),
+                                    {"content": '{"title":"OK","summary":"Done","chapters":[],"key_moments":[]}'},
+                                )()
+                            },
+                        )()
+                    ]
+                },
+            )()
+
+    class FakeClient:
+        chat = type("Chat", (), {"completions": FakeCompletions()})()
+
+    monkeypatch.setattr(llm, "make_client", lambda *_args, **_kwargs: FakeClient())
+    monkeypatch.setattr(llm, "_sleep_with_cancellation", lambda seconds, _is_cancelled=None: sleeps.append(seconds))
+
+    config = JobConfig(
+        transcription_mode=TranscriptionMode.local_faster_whisper,
+        note_api_key="note-key",
+        note_base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+        note_model="glm-5.4",
+        note_language=NoteLanguage.zh,
+        original_filename="demo.mp4",
+    )
+
+    draft = llm.call_note_model(config, [{"role": "user", "content": "hello"}])
+
+    assert draft.title == "OK"
+    assert attempts["count"] == 3
+    assert len(sleeps) == 2
+    assert all(delay > 0 for delay in sleeps)
+

@@ -728,3 +728,100 @@ def test_distant_matching_slide_layout_prefers_the_stronger_candidate() -> None:
     assert [frame.id for frame in candidates if frame.selected] == ["annotated", "editor"]
     assert candidates[0].duplicate_of == "annotated"
     assert "duplicate_frame" not in candidates[1].risk_flags
+
+
+def test_distant_annotated_slide_within_hamming_distance_6_is_deduplicated() -> None:
+    from backend.app.frame_candidates import _select_default_candidates
+
+    # Differ in 5 bits (<= HASH_DUPLICATE_DISTANCE=6) on same bright slide layout
+    clean_slide = FrameCandidate(
+        id="clean", chapter_index=0, time=100, path="clean.jpg", reason="VAE Loss",
+        source="note_key_moment", hash="bf3f43c3ffc1c3ff", similarity=0,
+        quality_score=0.72, bright_ratio=0.72, contrast=0.14,
+    )
+    annotated_slide = clean_slide.model_copy(update={
+        "id": "annotated", "chapter_index": 3, "time": 900, "hash": "bf3f43c3ffc1c3e0",
+        "quality_score": 0.86,
+    })
+
+    candidates = _select_default_candidates([clean_slide, annotated_slide], 3)
+
+    assert [frame.id for frame in candidates if frame.selected] == ["annotated"]
+    assert candidates[0].duplicate_of == "annotated"
+    assert "duplicate_frame" in candidates[0].risk_flags
+
+
+def test_default_frame_selection_spreads_frames_temporally_on_long_videos() -> None:
+    from backend.app.frame_candidates import _select_default_candidates
+
+    candidates = [
+        FrameCandidate(
+            id="early-1", chapter_index=0, time=100, path="e1.jpg", reason="Early 1",
+            source="note_key_moment", hash="1111111111111111", similarity=0.0, quality_score=0.95,
+        ),
+        FrameCandidate(
+            id="early-2", chapter_index=1, time=150, path="e2.jpg", reason="Early 2",
+            source="note_key_moment", hash="2222222222222222", similarity=0.0, quality_score=0.94,
+        ),
+        FrameCandidate(
+            id="mid-1", chapter_index=2, time=1200, path="m1.jpg", reason="Mid 1",
+            source="note_key_moment", hash="3333333333333333", similarity=0.0, quality_score=0.88,
+        ),
+        FrameCandidate(
+            id="late-1", chapter_index=3, time=2400, path="l1.jpg", reason="Late 1",
+            source="note_key_moment", hash="4444444444444444", similarity=0.0, quality_score=0.85,
+        ),
+    ]
+
+    selected = [frame.id for frame in _select_default_candidates(candidates, 3) if frame.selected]
+
+    assert selected == ["early-1", "mid-1", "late-1"]
+
+
+def test_capture_custom_frame_candidate_endpoint_adds_and_selects_frame(tmp_path, monkeypatch) -> None:
+    outputs_root = tmp_path / "outputs"
+    job_id = "job-custom-frame"
+    job_dir = outputs_root / job_id
+    job_dir.mkdir(parents=True)
+    write_candidate_job(job_dir)
+    (job_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "status": "succeeded",
+                "duration_seconds": 120.0,
+                "config": {
+                    "transcription_mode": "local_faster_whisper",
+                    "original_filename": "input.mp4",
+                    "frame_limit": 2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_extract_frame(_video_path: Path, output_path: Path, timestamp: float, _duration: float | None) -> float:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(f"jpg-{timestamp}".encode())
+        return timestamp
+
+    monkeypatch.setattr(main, "OUTPUTS_ROOT", outputs_root)
+    monkeypatch.setattr(main, "store", JobStore(outputs_root))
+    monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract_frame)
+
+    client = TestClient(app)
+    client.post(f"/api/jobs/{job_id}/review-assets/prepare")
+
+    response = client.post(
+        f"/api/jobs/{job_id}/frame-candidates/capture",
+        json={"chapter_index": 0, "timestamp": 27.5, "reason": "手动微调截图"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    custom = [candidate for candidate in payload["candidates"] if "_custom_" in candidate["id"]]
+    assert len(custom) == 1
+    assert custom[0]["time"] == 27.5
+    assert custom[0]["chapter_index"] == 0
+    assert custom[0]["reason"] == "手动微调截图"
+

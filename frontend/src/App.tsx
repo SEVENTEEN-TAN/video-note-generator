@@ -127,6 +127,7 @@ export function App() {
     resetJobResources,
     reviewDraft,
     setFrameCandidateError,
+    setFrameCandidateIndex,
     setNoteVersions,
     setPreviewVersionId,
     setReviewDraft,
@@ -214,6 +215,8 @@ export function App() {
     setPreviewVersionId
   });
   const {
+    captureCustomFrame: handleCaptureCustomFrame,
+    capturingChapterIndex,
     closeFrameReview,
     isFrameReviewOpen,
     openFrameReview,
@@ -230,6 +233,7 @@ export function App() {
     refreshQualityReport,
     reviewDraft,
     setFrameCandidateError,
+    setFrameCandidateIndex,
     setJob,
     setReviewDraft
   });
@@ -358,6 +362,9 @@ export function App() {
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
       if (event.key === "Escape") {
+        if (document.querySelector(".frame-image-preview-backdrop")) {
+          return;
+        }
         setIsSettingsOpen(false);
         closeFrameReview();
         return;
@@ -584,13 +591,23 @@ export function App() {
       />
       {isFrameReviewOpen && job && frameCandidateIndex && reviewDraft && (
         <FrameReviewModal
+          canFinalize={job.status === "awaiting_note_review"}
+          capturingChapterIndex={capturingChapterIndex}
           contextByChapter={frameCandidateContextByChapter}
           groups={frameCandidateGroups}
           error={frameCandidateError}
           frameLimit={previewVersion?.frame_limit ?? frameLimit}
-          isBusy={isBusy || Boolean(reviewDraftSavingId)}
+          isBusy={isBusy || Boolean(reviewDraftSavingId) || capturingChapterIndex !== null}
+          isFinalizing={isFinalizingJob}
           jobId={job.job_id}
           noteChunks={noteChunks}
+          onCaptureFrame={(chapterIndex, timestamp, reason) =>
+            void handleCaptureCustomFrame(chapterIndex, timestamp, reason)
+          }
+          onFinalize={() => {
+            closeFrameReview();
+            void handleFinalizeJob();
+          }}
           onSaveParagraph={(paragraphId, body, selectedFrameIds, status, replaceFrameId) =>
             void handleSaveReviewParagraph(paragraphId, body, selectedFrameIds, status, replaceFrameId)
           }

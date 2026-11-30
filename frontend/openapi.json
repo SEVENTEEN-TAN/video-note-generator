@@ -703,6 +703,32 @@
         "title": "CudaDependencyInstallState",
         "type": "object"
       },
+      "CustomFrameCaptureRequest": {
+        "properties": {
+          "chapter_index": {
+            "minimum": 0.0,
+            "title": "Chapter Index",
+            "type": "integer"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 240,
+            "title": "Reason",
+            "type": "string"
+          },
+          "timestamp": {
+            "minimum": 0.0,
+            "title": "Timestamp",
+            "type": "number"
+          }
+        },
+        "required": [
+          "chapter_index",
+          "timestamp"
+        ],
+        "title": "CustomFrameCaptureRequest",
+        "type": "object"
+      },
       "FFmpegRuntimeStatus": {
         "properties": {
           "available": {
@@ -4030,6 +4056,90 @@
           }
         },
         "summary": "Get Frame Candidates",
+        "tags": [
+          "review"
+        ]
+      }
+    },
+    "/api/jobs/{job_id}/frame-candidates/capture": {
+      "post": {
+        "operationId": "capture_job_frame_candidate_api_jobs__job_id__frame_candidates_capture_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_state_revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected State Revision"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_artifact_revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Artifact Revision"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CustomFrameCaptureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrameCandidateIndex"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Capture Job Frame Candidate",
         "tags": [
           "review"
         ]

@@ -59,9 +59,12 @@ export function SettingsNoteApiSection({
   onTestConnection,
   onThinkingEnabledChange
 }: SettingsNoteApiSectionProps) {
-  function applyPreset(nextProtocol: AIProtocol, nextBaseUrl: string) {
+  function applyPreset(nextProtocol: AIProtocol, nextBaseUrl: string, suggestedContextWindow?: number) {
     onProtocolChange(nextProtocol);
     onBaseUrlChange(nextBaseUrl);
+    if (suggestedContextWindow && contextWindowTokens === 32768) {
+      onContextWindowTokensChange(suggestedContextWindow);
+    }
   }
 
   return (
@@ -88,7 +91,7 @@ export function SettingsNoteApiSection({
         <button type="button" onClick={() => applyPreset("openai_chat_completions", QWEN_BASE_URL)}>
           Qwen
         </button>
-        <button type="button" onClick={() => applyPreset("openai_chat_completions", BIGMODEL_CHAT_BASE_URL)}>
+        <button type="button" onClick={() => applyPreset("openai_chat_completions", BIGMODEL_CHAT_BASE_URL, 131072)}>
           智谱 Chat
         </button>
         <button type="button" onClick={() => applyPreset("openai_responses", BIGMODEL_RESPONSES_BASE_URL)}>

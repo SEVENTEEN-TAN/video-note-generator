@@ -406,6 +406,27 @@ def extract_frames(
     return results
 
 
+def _cluster_half_second_timestamps(safe_times: list[float]) -> list[list[float]]:
+    """Group evenly spaced 0.5s timestamps into short contiguous decode windows."""
+    clusters: list[list[float]] = []
+    current: list[float] = []
+    for timestamp in safe_times:
+        if (
+            current
+            and abs((timestamp - current[-1]) - 0.5) <= 0.02
+            and (timestamp - current[0]) <= 2.55
+            and len(current) < 6
+        ):
+            current.append(timestamp)
+        else:
+            if current:
+                clusters.append(current)
+            current = [timestamp]
+    if current:
+        clusters.append(current)
+    return clusters
+
+
 def extract_grayscale_frames(
     video_path: Path,
     timestamps: list[float],
@@ -431,18 +452,69 @@ def extract_grayscale_frames(
     if not safe_times:
         return {}
 
+    expected_size = width * height
+    clusters = _cluster_half_second_timestamps(sorted(safe_times))
     samples: dict[float, bytes] = {}
+    missing_times: list[float] = []
+
     with tempfile.TemporaryDirectory(prefix="video-note-scene-") as temporary:
         temporary_root = Path(temporary)
-        for batch_start in range(0, len(safe_times), max(1, batch_size)):
-            batch = safe_times[batch_start : batch_start + max(1, batch_size)]
+        for batch_start in range(0, len(clusters), max(1, batch_size)):
+            batch = clusters[batch_start : batch_start + max(1, batch_size)]
             args = ["-y", "-hide_banner"]
-            outputs: list[tuple[float, Path]] = []
+            outputs: list[tuple[list[float], Path]] = []
+            for cluster in batch:
+                args.extend(["-ss", f"{cluster[0]:.3f}", "-i", str(video_path)])
+            for input_index, cluster in enumerate(batch):
+                output_path = temporary_root / f"cluster_{batch_start + input_index:04d}.gray"
+                outputs.append((cluster, output_path))
+                if len(cluster) > 1:
+                    vf = f"fps=2,scale={width}:{height},format=gray"
+                else:
+                    vf = f"scale={width}:{height},format=gray"
+                args.extend(
+                    [
+                        "-map",
+                        f"{input_index}:v:0",
+                        "-frames:v",
+                        str(len(cluster)),
+                        "-vf",
+                        vf,
+                        "-f",
+                        "rawvideo",
+                        str(output_path),
+                    ]
+                )
+            _run_ffmpeg_with_optional_cancellation(args, is_cancelled)
+            for cluster, output_path in outputs:
+                payload = output_path.read_bytes() if output_path.exists() else b""
+                if len(payload) >= expected_size * len(cluster):
+                    for offset_idx, ts in enumerate(cluster):
+                        start_byte = offset_idx * expected_size
+                        samples[ts] = payload[start_byte : start_byte + expected_size]
+                elif len(cluster) == 1:
+                    raise FFmpegError(
+                        f"Scene sample at {cluster[0]:.3f}s produced {len(payload)} bytes; "
+                        f"expected {expected_size}."
+                    )
+                else:
+                    for offset_idx, ts in enumerate(cluster):
+                        start_byte = offset_idx * expected_size
+                        if start_byte + expected_size <= len(payload):
+                            samples[ts] = payload[start_byte : start_byte + expected_size]
+                        else:
+                            missing_times.append(ts)
+
+        # Fallback to individual seeks for any tail frames missed by clustered fps decode
+        for batch_start in range(0, len(missing_times), max(1, batch_size)):
+            batch = missing_times[batch_start : batch_start + max(1, batch_size)]
+            args = ["-y", "-hide_banner"]
+            fallback_outputs: list[tuple[float, Path]] = []
             for timestamp in batch:
                 args.extend(["-ss", f"{timestamp:.3f}", "-i", str(video_path)])
             for input_index, timestamp in enumerate(batch):
-                output_path = temporary_root / f"sample_{batch_start + input_index:04d}.gray"
-                outputs.append((timestamp, output_path))
+                output_path = temporary_root / f"fallback_{batch_start + input_index:04d}.gray"
+                fallback_outputs.append((timestamp, output_path))
                 args.extend(
                     [
                         "-map",
@@ -457,8 +529,7 @@ def extract_grayscale_frames(
                     ]
                 )
             _run_ffmpeg_with_optional_cancellation(args, is_cancelled)
-            expected_size = width * height
-            for timestamp, output_path in outputs:
+            for timestamp, output_path in fallback_outputs:
                 payload = output_path.read_bytes()
                 if len(payload) < expected_size:
                     raise FFmpegError(
@@ -466,7 +537,8 @@ def extract_grayscale_frames(
                         f"expected {expected_size}."
                     )
                 samples[timestamp] = payload[:expected_size]
-    return samples
+
+    return {ts: samples[ts] for ts in safe_times if ts in samples}
 
 
 def _frame_seek_candidates(safe_time: float) -> list[float]:

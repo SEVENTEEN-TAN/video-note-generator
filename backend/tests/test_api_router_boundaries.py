@@ -34,6 +34,7 @@ EXPECTED_ROUTE_MODULES = {
     ("GET", "/api/jobs/{job_id}/frame-candidates"): "backend.app.api.review",
     ("POST", "/api/jobs/{job_id}/frame-candidates/{candidate_id}/select"): "backend.app.api.review",
     ("POST", "/api/jobs/{job_id}/frame-candidates/{candidate_id}/reject"): "backend.app.api.review",
+    ("POST", "/api/jobs/{job_id}/frame-candidates/capture"): "backend.app.api.review",
     ("GET", "/api/jobs/{job_id}/review-draft"): "backend.app.api.review",
     ("POST", "/api/jobs/{job_id}/review-assets/prepare"): "backend.app.api.review",
     ("PATCH", "/api/jobs/{job_id}/review-draft/paragraphs/{paragraph_id}"): "backend.app.api.review",

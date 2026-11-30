@@ -74,6 +74,73 @@ def analyze_frame_candidate(path: Path) -> tuple[str, FrameVisualQuality]:
     return _average_hash(path, hash_pixels), quality
 
 
+def analyze_frame_candidates(paths: list[Path], *, batch_size: int = 24) -> dict[Path, tuple[str, FrameVisualQuality]]:
+    """Batch-decode candidate images in fewer FFmpeg invocations."""
+    results: dict[Path, tuple[str, FrameVisualQuality]] = {}
+    supported: list[Path] = []
+    for path in paths:
+        if not _is_supported_image(path):
+            results[path] = (_average_hash(path, b""), _unavailable_quality())
+        else:
+            supported.append(path)
+    if not supported:
+        return results
+    if len(supported) == 1:
+        results[supported[0]] = analyze_frame_candidate(supported[0])
+        return results
+
+    tile_width = HASH_WIDTH + SAMPLE_WIDTH
+    tile_bytes = tile_width * SAMPLE_HEIGHT
+    ffmpeg_path = require_ffmpeg()
+    for start in range(0, len(supported), max(1, batch_size)):
+        batch = supported[start : start + max(1, batch_size)]
+        if len(batch) == 1:
+            results[batch[0]] = analyze_frame_candidate(batch[0])
+            continue
+        command = [ffmpeg_path, "-hide_banner", "-loglevel", "error"]
+        filter_parts: list[str] = []
+        outputs: list[str] = []
+        for idx, path in enumerate(batch):
+            command.extend(["-i", str(path)])
+            filter_parts.append(
+                f"[{idx}:v]split[h{idx}][q{idx}];"
+                f"[h{idx}]scale={HASH_WIDTH}:{HASH_WIDTH},format=gray,pad={HASH_WIDTH}:{SAMPLE_HEIGHT}[hp{idx}];"
+                f"[q{idx}]scale={SAMPLE_WIDTH}:{SAMPLE_HEIGHT},format=gray[qs{idx}];"
+                f"[hp{idx}][qs{idx}]hstack[o{idx}]"
+            )
+            outputs.append(f"[o{idx}]")
+        filter_parts.append(f"{''.join(outputs)}vstack=inputs={len(batch)}[out]")
+        command.extend([
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "[out]",
+            "-frames:v", "1",
+            "-f", "rawvideo",
+            "pipe:1",
+        ])
+        kwargs: dict[str, object] = {"capture_output": True}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            completed = subprocess.run(command, **kwargs)
+            payload = completed.stdout if completed.returncode == 0 else b""
+        except OSError:
+            payload = b""
+        if len(payload) != tile_bytes * len(batch):
+            for path in batch:
+                results[path] = analyze_frame_candidate(path)
+            continue
+        for idx, path in enumerate(batch):
+            tile = payload[idx * tile_bytes : (idx + 1) * tile_bytes]
+            rows = [tile[offset : offset + tile_width] for offset in range(0, tile_bytes, tile_width)]
+            hash_pixels = b"".join(row[:HASH_WIDTH] for row in rows[:HASH_WIDTH])
+            quality_pixels = b"".join(row[HASH_WIDTH:] for row in rows)
+            results[path] = (
+                _average_hash(path, hash_pixels),
+                analyze_grayscale_pixels(quality_pixels, SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            )
+    return results
+
+
 def _average_hash(path: Path, pixels: bytes) -> str:
     if len(pixels) == HASH_WIDTH * HASH_WIDTH:
         average = sum(pixels) / len(pixels)
@@ -121,6 +188,12 @@ def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVis
     penalty += 0.18 if "low_contrast" in flags else 0.0
     penalty += 0.27 if "blurry_frame" in flags else 0.0
     exposure_balance = max(0.0, 1.0 - abs(brightness - 0.5) * 1.6)
+    # Legible light-background slides (formulas/diagrams) and dark-theme code IDEs carry
+    # crisp edge detail without mid-gray photo brightness; avoid penalizing them in ranking.
+    if detail_ratio >= 0.05 and not any(
+        flag in flags for flag in ("black_frame", "white_frame", "underexposed", "overexposed")
+    ):
+        exposure_balance = max(exposure_balance, 0.85)
     base_score = 0.45 * min(1.0, sharpness / 0.30) + 0.30 * min(1.0, contrast / 0.22) + 0.25 * exposure_balance
     score = max(0.0, min(1.0, base_score - penalty))
 

@@ -92,7 +92,11 @@ def render_note_markdown(
         lines.append("")
 
     if draft.markdown_body:
-        lines.extend(["## 补充笔记", "", draft.markdown_body.strip(), ""])
+        body = draft.markdown_body.strip()
+        if body.startswith("## "):
+            lines.extend([body, ""])
+        else:
+            lines.extend(["## 补充笔记", "", body, ""])
 
     lines.extend(
         [

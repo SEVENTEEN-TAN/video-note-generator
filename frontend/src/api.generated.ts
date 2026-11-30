@@ -1,4 +1,4 @@
-// OpenAPI-SHA256: 34b8b051367411cacfd3d491fa2c7ccb170160d54e72b04216634e29fc166039
+// OpenAPI-SHA256: 539896cc4a31ae054cf254a086a87f625485d99585f97e7c00cc54938acc92d6
 export interface paths {
     "/api/ai/models": {
         parameters: {
@@ -217,6 +217,23 @@ export interface paths {
         get: operations["get_frame_candidates_api_jobs__job_id__frame_candidates_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{job_id}/frame-candidates/capture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Capture Job Frame Candidate */
+        post: operations["capture_job_frame_candidate_api_jobs__job_id__frame_candidates_capture_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1153,6 +1170,18 @@ export interface components {
              * @enum {string}
              */
             status: "idle" | "pending" | "running" | "succeeded" | "failed";
+        };
+        /** CustomFrameCaptureRequest */
+        CustomFrameCaptureRequest: {
+            /** Chapter Index */
+            chapter_index: number;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Timestamp */
+            timestamp: number;
         };
         /** FFmpegRuntimeStatus */
         FFmpegRuntimeStatus: {
@@ -2718,6 +2747,44 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrameCandidateIndex"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capture_job_frame_candidate_api_jobs__job_id__frame_candidates_capture_post: {
+        parameters: {
+            query?: {
+                expected_state_revision?: number | null;
+                expected_artifact_revision?: string | null;
+            };
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomFrameCaptureRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

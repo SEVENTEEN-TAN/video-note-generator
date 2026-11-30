@@ -33,6 +33,7 @@ type JobResources = {
   resetJobResources: () => void;
   reviewDraft: ReviewDraft | null;
   setFrameCandidateError: Dispatch<SetStateAction<string>>;
+  setFrameCandidateIndex: Dispatch<SetStateAction<FrameCandidateIndex | null>>;
   setNoteVersions: Dispatch<SetStateAction<NoteVersionIndex | null>>;
   setPreviewVersionId: Dispatch<SetStateAction<string>>;
   setReviewDraft: Dispatch<SetStateAction<ReviewDraft | null>>;
@@ -306,6 +307,7 @@ export function useJobResources(job: JobState | null): JobResources {
       resetJobResources,
       reviewDraft,
       setFrameCandidateError,
+      setFrameCandidateIndex,
       setNoteVersions,
       setPreviewVersionId,
       setReviewDraft,

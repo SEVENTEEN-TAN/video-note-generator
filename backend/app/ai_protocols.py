@@ -37,6 +37,25 @@ def make_client(api_key: str, base_url: str) -> OpenAI:
     )
 
 
+def uses_zhipu_thinking_param(base_url: str, model: str) -> bool:
+    normalized_url = base_url.strip().casefold()
+    normalized_model = model.strip().casefold()
+    return (
+        "bigmodel.cn" in normalized_url
+        or "zhipuai" in normalized_url
+        or normalized_model.startswith("glm-")
+    )
+
+
+def chat_thinking_kwargs(base_url: str, model: str, thinking_enabled: bool) -> dict[str, Any]:
+    if thinking_enabled:
+        return {}
+    kwargs: dict[str, Any] = {"reasoning_effort": "none"}
+    if uses_zhipu_thinking_param(base_url, model):
+        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    return kwargs
+
+
 def request_json_text(
     *,
     protocol: AIProtocol | str,
@@ -56,9 +75,8 @@ def request_json_text(
             "temperature": temperature,
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
+            **chat_thinking_kwargs(base_url, model, thinking_enabled),
         }
-        if not thinking_enabled:
-            request_kwargs["reasoning_effort"] = "none"
         response = make_client(api_key, base_url).chat.completions.create(**request_kwargs)
         return str(response.choices[0].message.content or "")
     if selected == AIProtocol.openai_responses:

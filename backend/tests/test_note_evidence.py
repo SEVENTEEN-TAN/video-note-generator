@@ -336,3 +336,22 @@ def test_numeric_audit_ignores_reference_timecodes_and_preserves_claims() -> Non
     numbers, _identifiers = audit_claim_text(note, "A latent dimension of 64, error rate of 3.5%.")
 
     assert numbers == ["128"]
+
+
+def test_evidence_audit_normalizes_chinese_spoken_numerals_and_interval_brackets() -> None:
+    note = "隐藏层维度 512，输入范围 [-1,1]，加噪比例 0.3，分成 2 个部分，共 3 个阶段，缺失数值 99。"
+    evidence = "隐藏层五百一十二维，范围负一到一，乘以零点三，分为两个部分，一共三个阶段。"
+
+    numbers, _identifiers = audit_claim_text(note, evidence)
+
+    assert numbers == ["99"]
+
+
+def test_evidence_audit_matches_chinese_adjacent_lowercase_identifiers_and_skips_greek_math() -> None:
+    note = r"计算 KL 散度与 VAE 损失，参数为 $\mu_1$ 和 $\sigma_1$，调用 Conv2d，以及不存在的 MagicNet-9。"
+    evidence = "我们算kl散度，然后用vae做生成，再调一下conv2d层。"
+
+    _numbers, identifiers = audit_claim_text(note, evidence)
+
+    assert identifiers == ["MagicNet-9"]
+

@@ -450,6 +450,12 @@ class ReviewDraftParagraphUpdate(BaseModel):
     status: Literal["needs_review", "edited", "approved"] = "edited"
 
 
+class CustomFrameCaptureRequest(BaseModel):
+    chapter_index: int = Field(ge=0)
+    timestamp: float = Field(ge=0)
+    reason: str = Field(default="", max_length=240)
+
+
 class TranscriptCorrectionRequest(BaseModel):
     note_api_key: str
     note_api_protocol: AIProtocol = AIProtocol.openai_chat_completions

@@ -18,17 +18,26 @@ VIDEO_TIMECODE_PATTERN = re.compile(
     r"(?<![\d:：])\d{1,3}[:：][0-5]\d[:：][0-5]\d(?:[.,，．]\d{1,3})?(?![\d:：])"
 )
 NUMERIC_CLAIM_PATTERN = re.compile(
-    r"(?<![\d][.,])(?<![A-Za-z0-9_])\d+(?:[.,]\d+)*"
+    r"(?<![\d][.,])(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
     r"(?:\s*(?:%|％|倍|个|年|月|日|小时|分钟|秒|元|美元|万元|亿元|GB|MB|TB|KB))?"
-    r"(?![A-Za-z0-9_]|[.,]\d)",
+    r"(?![A-Za-z0-9_]|\.\d)",
     re.IGNORECASE,
 )
+CHINESE_NUMERAL_PATTERN = re.compile(
+    r"(?:百分之)?[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?"
+    r"(?:%|％|倍|个|年|月|日|小时|分钟|秒|元|美元|万元|亿元)?"
+)
+_CHINESE_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CHINESE_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
 TECHNICAL_IDENTIFIER_PATTERN = re.compile(
-    r"(?<!\w)(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     r"[A-Za-z]+[-_.+]\d+(?:[.-]\d+)*[A-Za-z0-9]*"
     r"|[A-Za-z]*\d+[A-Za-z][A-Za-z0-9-]*"
     r"|[A-Z]{2,}"
-    r")(?!\w)"
+    r")(?![A-Za-z0-9_])"
+)
+EVIDENCE_ASCII_TOKEN_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.-]*(?![A-Za-z0-9_])"
 )
 
 
@@ -421,15 +430,23 @@ def review_quote_times(body: str) -> list[str]:
 
 def audit_claim_text(claim_text: str, evidence_text: str) -> tuple[list[str], list[str]]:
     return (
-        _unsupported_claims(
+        _unsupported_numeric_claims(
             _extract_numeric_claims(claim_text),
-            _extract_numeric_claims(evidence_text),
+            _extract_evidence_numeric_claims(evidence_text),
         ),
         _unsupported_claims(
             _extract_technical_identifiers(claim_text),
-            _extract_technical_identifiers(evidence_text),
+            _extract_evidence_technical_identifiers(evidence_text),
         ),
     )
+
+
+def _extract_evidence_technical_identifiers(text: str) -> list[str]:
+    identifiers = _extract_technical_identifiers(text)
+    # Chinese ASR transcripts often transcribe acronyms in lowercase (e.g. "vae", "kl", "mse")
+    # or directly adjacent to Chinese characters without spaces.
+    identifiers.extend(_unique_matches(EVIDENCE_ASCII_TOKEN_PATTERN, text))
+    return identifiers
 
 
 def _extract_numeric_claims(text: str) -> list[str]:
@@ -437,11 +454,131 @@ def _extract_numeric_claims(text: str) -> list[str]:
     return _unique_matches(NUMERIC_CLAIM_PATTERN, VIDEO_TIMECODE_PATTERN.sub(" ", text))
 
 
+def _parse_chinese_integer(text: str) -> int | None:
+    if not text:
+        return None
+    if all(char in _CHINESE_DIGITS for char in text):
+        if len(text) == 1:
+            return _CHINESE_DIGITS[text]
+        # Spoken digit sequences like "五一二" -> 512 or "二零二五" -> 2025
+        value = 0
+        for char in text:
+            value = value * 10 + _CHINESE_DIGITS[char]
+        return value
+    total = 0
+    section = 0
+    current = 0
+    has_digit = False
+    for char in text:
+        if char in _CHINESE_DIGITS:
+            current = _CHINESE_DIGITS[char]
+            has_digit = True
+        elif char in _CHINESE_UNITS:
+            unit = _CHINESE_UNITS[char]
+            if unit == 10000:
+                section = (section + (current if has_digit else 1)) * unit
+                total += section
+                section = 0
+            else:
+                if not has_digit and unit == 10:
+                    current = 1
+                elif not has_digit:
+                    return None
+                section += current * unit
+            current = 0
+            has_digit = False
+        else:
+            return None
+    return total + section + current
+
+
+def _extract_chinese_numeric_equivalents(text: str) -> list[str]:
+    values: list[str] = []
+    for match in CHINESE_NUMERAL_PATTERN.finditer(text):
+        token = match.group(0)
+        is_percent = token.startswith("百分之")
+        if is_percent:
+            token = token[3:]
+        unit = ""
+        for suffix in ("小时", "分钟", "美元", "万元", "亿元", "%", "％", "倍", "个", "年", "月", "日", "秒", "元"):
+            if token.endswith(suffix):
+                unit = "%" if suffix == "％" else suffix
+                token = token[: -len(suffix)]
+                break
+        if not token:
+            continue
+        if "点" in token:
+            int_part, frac_part = token.split("点", 1)
+            if not frac_part or not all(ch in _CHINESE_DIGITS for ch in frac_part):
+                continue
+            parsed_int = _parse_chinese_integer(int_part) if int_part else 0
+            if parsed_int is None:
+                continue
+            frac_digits = "".join(str(_CHINESE_DIGITS[ch]) for ch in frac_part)
+            num_str = f"{parsed_int}.{frac_digits}"
+        else:
+            parsed_int = _parse_chinese_integer(token)
+            if parsed_int is None:
+                continue
+            num_str = str(parsed_int)
+        if is_percent:
+            values.append(f"{num_str}%")
+        elif unit:
+            values.append(f"{num_str}{unit}")
+            if unit == "个":
+                values.append(num_str)
+        else:
+            values.append(num_str)
+    return values
+
+
+def _extract_evidence_numeric_claims(text: str) -> list[str]:
+    cleaned = VIDEO_TIMECODE_PATTERN.sub(" ", text)
+    claims = _extract_numeric_claims(cleaned)
+    claims.extend(_extract_chinese_numeric_equivalents(cleaned))
+    return claims
+
+
+def _numeric_claim_variants(value: str) -> set[str]:
+    normalized = _normalize_evidence_text(value)
+    variants = {normalized}
+    if normalized.endswith("％"):
+        variants.add(f"{normalized[:-1]}%")
+    # Canonicalize trailing .0 (e.g. "1.0" <-> "1")
+    num_match = re.fullmatch(r"(\d+(?:\.\d+)?)(.*)", normalized)
+    if num_match:
+        num_part, unit_part = num_match.groups()
+        if "." in num_part:
+            stripped = num_part.rstrip("0").rstrip(".")
+            variants.add(f"{stripped}{unit_part}")
+        if unit_part == "个":
+            variants.add(num_part)
+    return variants
+
+
+def _unsupported_numeric_claims(claims: list[str], evidence_claims: list[str]) -> list[str]:
+    normalized_evidence: set[str] = set()
+    for value in evidence_claims:
+        normalized_evidence.update(_numeric_claim_variants(value))
+    missing = [
+        claim
+        for claim in claims
+        if not _numeric_claim_variants(claim).intersection(normalized_evidence)
+    ]
+    return missing[:8]
+
+
+_MATH_SUBSCRIPT_IDENTIFIER = re.compile(
+    r"^(?:mu|sigma|alpha|beta|gamma|delta|theta|lambda|epsilon|eps|eta|phi|psi|omega|logvar|var)_\d+$",
+    re.IGNORECASE,
+)
+
+
 def _extract_technical_identifiers(text: str) -> list[str]:
     return [
         value
         for value in _unique_matches(TECHNICAL_IDENTIFIER_PATTERN, text)
-        if not value.isdigit()
+        if not value.isdigit() and not _MATH_SUBSCRIPT_IDENTIFIER.match(value)
     ]
 
 

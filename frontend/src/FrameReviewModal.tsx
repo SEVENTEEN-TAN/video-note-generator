@@ -1,4 +1,4 @@
-import { CheckCircle2, Loader2, RefreshCw, X, ZoomIn } from "lucide-react";
+import { Camera, CheckCircle2, ChevronLeft, ChevronRight, Loader2, RefreshCw, X, ZoomIn } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { formatSecondsRange } from "./format";
@@ -12,18 +12,29 @@ import type {
   ReviewDraftParagraphStatus
 } from "./types";
 
-type SelectedFrameOption = { id: string; chapterId: string; label: string };
-type FramePreview = { candidate: FrameCandidate; select?: () => void; selectLabel: string };
+type SelectedFrameOption = { id: string; chapterId: string; label: string; path: string };
+type FramePreview = {
+  candidate: FrameCandidate;
+  chapterCandidates: FrameCandidate[];
+  select?: () => void;
+  selectLabel: string;
+};
+type ReviewFilter = "all" | "with_frame" | "without_frame" | "attention";
 
 type FrameReviewModalProps = {
+  canFinalize?: boolean;
+  capturingChapterIndex?: number | null;
   error: string;
   frameLimit: number;
   contextByChapter: Map<number, FrameCandidateIndex["chapter_contexts"][number]>;
   groups: [number, FrameCandidate[]][];
   isBusy: boolean;
+  isFinalizing?: boolean;
   jobId: string;
   noteChunks: NoteChunkIndex | null;
+  onCaptureFrame?: (chapterIndex: number, timestamp: number, reason?: string) => void;
   onClose: () => void;
+  onFinalize?: () => void;
   onRegenerateNote: () => void;
   onRegenerateChunk: (chunkId: string) => void;
   onSaveParagraph: (
@@ -39,14 +50,19 @@ type FrameReviewModalProps = {
 };
 
 export function FrameReviewModal({
+  canFinalize = false,
+  capturingChapterIndex = null,
   contextByChapter,
   error,
   frameLimit,
   groups,
   isBusy,
+  isFinalizing = false,
   jobId,
   noteChunks,
+  onCaptureFrame,
   onClose,
+  onFinalize,
   onRegenerateNote,
   onRegenerateChunk,
   onSaveParagraph,
@@ -62,12 +78,61 @@ export function FrameReviewModal({
       return {
         id,
         chapterId: paragraph.id,
-        label: candidate ? `${paragraph.title} · ${formatCandidateTime(candidate.time)}` : paragraph.title
+        label: candidate ? `${paragraph.title} · ${formatCandidateTime(candidate.time)}` : paragraph.title,
+        path: candidate?.path ?? ""
       };
     })
   );
   const [preview, setPreview] = useState<FramePreview | null>(null);
+  const [filter, setFilter] = useState<ReviewFilter>("all");
   const previewCandidate = preview?.candidate;
+
+  useEffect(() => {
+    if (!preview || !previewCandidate) {
+      return;
+    }
+    function handleLightboxKey(event: KeyboardEvent) {
+      if (!preview || !previewCandidate) {
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPreview(null);
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        const list = preview.chapterCandidates;
+        if (list.length <= 1) {
+          return;
+        }
+        event.preventDefault();
+        const currentIndex = list.findIndex((item) => item.id === previewCandidate.id);
+        const delta = event.key === "ArrowRight" ? 1 : -1;
+        const nextIndex = (currentIndex + delta + list.length) % list.length;
+        const nextCandidate = list[nextIndex];
+        setPreview((current) => (current ? { ...current, candidate: nextCandidate, select: undefined } : null));
+      } else if (event.key === "Enter" && preview.select && !isBusy) {
+        event.preventDefault();
+        preview.select();
+        setPreview(null);
+      }
+    }
+    window.addEventListener("keydown", handleLightboxKey, true);
+    return () => window.removeEventListener("keydown", handleLightboxKey, true);
+  }, [isBusy, preview, previewCandidate]);
+
+  const attentionCount = reviewDraft.paragraphs.filter((paragraph) => paragraphNeedsAttention(paragraph, candidatesByChapter)).length;
+  const visibleParagraphs = reviewDraft.paragraphs.filter((paragraph) => {
+    if (filter === "with_frame") {
+      return paragraph.selected_frame_ids.length > 0;
+    }
+    if (filter === "without_frame") {
+      return paragraph.selected_frame_ids.length === 0;
+    }
+    if (filter === "attention") {
+      return paragraphNeedsAttention(paragraph, candidatesByChapter);
+    }
+    return true;
+  });
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
@@ -96,8 +161,12 @@ export function FrameReviewModal({
             <select
               defaultValue=""
               onChange={(event) => {
-                const section = document.getElementById(`review-${event.currentTarget.value}`);
-                section?.scrollIntoView({ block: "start" });
+                const targetId = event.currentTarget.value;
+                setFilter("all");
+                requestAnimationFrame(() => {
+                  const section = document.getElementById(`review-${targetId}`);
+                  section?.scrollIntoView({ block: "start" });
+                });
                 event.currentTarget.value = "";
               }}
             >
@@ -109,11 +178,27 @@ export function FrameReviewModal({
               ))}
             </select>
           </label>
+          <div className="review-filter-pills" role="group" aria-label="章节筛选">
+            <button className={filter === "all" ? "small-button strong" : "small-button"} onClick={() => setFilter("all")} type="button">
+              全部 ({reviewDraft.paragraphs.length})
+            </button>
+            <button className={filter === "with_frame" ? "small-button strong" : "small-button"} onClick={() => setFilter("with_frame")} type="button">
+              已选图 ({reviewDraft.paragraphs.filter((p) => p.selected_frame_ids.length > 0).length})
+            </button>
+            <button className={filter === "without_frame" ? "small-button strong" : "small-button"} onClick={() => setFilter("without_frame")} type="button">
+              未选图 ({reviewDraft.paragraphs.filter((p) => p.selected_frame_ids.length === 0).length})
+            </button>
+            {attentionCount > 0 && (
+              <button className={filter === "attention" ? "small-button strong" : "small-button"} onClick={() => setFilter("attention")} type="button">
+                待核对 ({attentionCount})
+              </button>
+            )}
+          </div>
           {error && <p className="inline-error" role="alert">{error}</p>}
         </div>
         <div className="modal-body frame-review-body">
           <div className="frame-candidate-groups">
-            {reviewDraft.paragraphs.map((paragraph) => {
+            {visibleParagraphs.map((paragraph) => {
               const candidates = candidatesByChapter.get(paragraph.chapter_index) ?? [];
               const context = contextByChapter.get(paragraph.chapter_index);
               const chunk =
@@ -127,10 +212,12 @@ export function FrameReviewModal({
                   frameLimit={frameLimit}
                   selectedFrames={selectedFrames}
                   isBusy={isBusy}
+                  isCapturing={capturingChapterIndex === paragraph.chapter_index}
                   isRegenerating={isRegeneratingThisChunk}
                   isSaving={savingParagraphId === paragraph.id}
                   jobId={jobId}
                   key={paragraph.id}
+                  onCaptureFrame={onCaptureFrame}
                   onPreviewCandidate={setPreview}
                   onRegenerate={() => {
                     chunk ? onRegenerateChunk(chunk.id) : onRegenerateNote();
@@ -144,13 +231,24 @@ export function FrameReviewModal({
         </div>
 
         <div className="modal-footer">
-          <button className="small-button strong" onClick={onClose} type="button">
+          {canFinalize && onFinalize && (
+            <button className="small-button strong" disabled={isBusy || isFinalizing} onClick={onFinalize} type="button">
+              {isFinalizing ? <Loader2 className="spin" size={14} /> : <CheckCircle2 size={14} />}
+              确认定稿
+            </button>
+          )}
+          <button className="small-button" onClick={onClose} type="button">
             完成
           </button>
         </div>
       </section>
       {preview && previewCandidate && (
-        <div className="frame-image-preview-backdrop" onMouseDown={(event) => event.stopPropagation()}>
+        <div className="frame-image-preview-backdrop" onMouseDown={(event) => {
+          event.stopPropagation();
+          if (event.target === event.currentTarget) {
+            setPreview(null);
+          }
+        }}>
           <section aria-label="候选配图预览" className="frame-image-preview" role="dialog">
             <div className="frame-image-preview-head">
               <div>
@@ -158,6 +256,38 @@ export function FrameReviewModal({
                 <span>{previewCandidate.reason}</span>
               </div>
               <div className="frame-candidate-group-actions">
+                {preview.chapterCandidates.length > 1 && (
+                  <>
+                    <button
+                      aria-label="上一张候选图"
+                      className="icon-button"
+                      onClick={() => {
+                        const list = preview.chapterCandidates;
+                        const idx = list.findIndex((item) => item.id === previewCandidate.id);
+                        const prev = list[(idx - 1 + list.length) % list.length];
+                        setPreview((current) => (current ? { ...current, candidate: prev, select: undefined } : null));
+                      }}
+                      title="上一张 (←)"
+                      type="button"
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                    <button
+                      aria-label="下一张候选图"
+                      className="icon-button"
+                      onClick={() => {
+                        const list = preview.chapterCandidates;
+                        const idx = list.findIndex((item) => item.id === previewCandidate.id);
+                        const next = list[(idx + 1) % list.length];
+                        setPreview((current) => (current ? { ...current, candidate: next, select: undefined } : null));
+                      }}
+                      title="下一张 (→)"
+                      type="button"
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  </>
+                )}
                 {preview.select && (
                   <button
                     className="small-button strong"
@@ -171,7 +301,7 @@ export function FrameReviewModal({
                     {preview.selectLabel}
                   </button>
                 )}
-                <button className="icon-button" onClick={() => setPreview(null)} title="关闭预览" type="button">
+                <button className="icon-button" onClick={() => setPreview(null)} title="关闭预览 (Esc)" type="button">
                   <X size={18} />
                 </button>
               </div>
@@ -201,9 +331,11 @@ function ReviewParagraphEditor({
   frameLimit,
   selectedFrames,
   isBusy,
+  isCapturing,
   isRegenerating,
   isSaving,
   jobId,
+  onCaptureFrame,
   onPreviewCandidate,
   onRegenerate,
   onSave,
@@ -213,9 +345,11 @@ function ReviewParagraphEditor({
   frameLimit: number;
   selectedFrames: SelectedFrameOption[];
   isBusy: boolean;
+  isCapturing: boolean;
   isRegenerating: boolean;
   isSaving: boolean;
   jobId: string;
+  onCaptureFrame?: (chapterIndex: number, timestamp: number, reason?: string) => void;
   onPreviewCandidate: (preview: FramePreview) => void;
   onRegenerate: () => void;
   onSave: (
@@ -230,6 +364,7 @@ function ReviewParagraphEditor({
   const [body, setBody] = useState(paragraph.body);
   const [selectedFrameIds, setSelectedFrameIds] = useState(paragraph.selected_frame_ids);
   const [replaceFrameId, setReplaceFrameId] = useState("");
+  const [customTimeInput, setCustomTimeInput] = useState("");
   const savedSelection = paragraph.selected_frame_ids.join("|");
 
   useEffect(() => setBody(paragraph.body), [paragraph.body, paragraph.id]);
@@ -246,11 +381,32 @@ function ReviewParagraphEditor({
   const overflow = Math.max(0, otherSelectedFrames.length + selectedFrameIds.length - frameLimit);
   const needsReplacement = overflow > 0 && selectedFrameIds.length > paragraph.selected_frame_ids.length;
   const canReplace = overflow === 1 && otherSelectedFrames.some((frame) => frame.id === replaceFrameId);
+  const baseNudgeTime =
+    candidates.find((item) => selectedSet.has(item.id))?.time ??
+    candidates[0]?.time ??
+    (paragraph.start_time + paragraph.end_time) / 2;
 
   function toggleFrame(candidateId: string) {
     setSelectedFrameIds((current) =>
       current.includes(candidateId) ? current.filter((id) => id !== candidateId) : [...current, candidateId]
     );
+  }
+
+  function applyChapterFrame(candidateId: string) {
+    const nextIds = [candidateId];
+    setSelectedFrameIds(nextIds);
+    const wouldOverflow = Math.max(0, otherSelectedFrames.length + nextIds.length - frameLimit);
+    if (wouldOverflow === 0) {
+      onSave(paragraph.id, body, nextIds, "edited");
+    }
+  }
+
+  function triggerCustomCapture(targetSeconds: number | null) {
+    if (!onCaptureFrame || targetSeconds === null || Number.isNaN(targetSeconds)) {
+      return;
+    }
+    const clamped = Math.max(0, targetSeconds);
+    onCaptureFrame(paragraph.chapter_index, clamped, `手动微调截取 · ${formatCandidateTime(clamped)}`);
   }
 
   return (
@@ -313,16 +469,73 @@ function ReviewParagraphEditor({
         </details>
 
         <div className="review-frame-column">
-          <strong>配图 · {candidates.length} 张候选</strong>
+          <div className="review-frame-column-head">
+            <strong>配图 · {candidates.length} 张候选</strong>
+            {onCaptureFrame && (
+              <div className="frame-nudge-controls" aria-label="微调抽帧">
+                {[-10, -5, 5, 10].map((delta) => (
+                  <button
+                    className="mini-nudge-button"
+                    disabled={isBusy || isCapturing}
+                    key={delta}
+                    onClick={() => triggerCustomCapture(baseNudgeTime + delta)}
+                    title={`在 ${formatCandidateTime(Math.max(0, baseNudgeTime + delta))} 处补抽一帧`}
+                    type="button"
+                  >
+                    {delta > 0 ? `+${delta}s` : `${delta}s`}
+                  </button>
+                ))}
+                <input
+                  aria-label="自定义抽帧时间"
+                  className="mini-time-input"
+                  disabled={isBusy || isCapturing}
+                  onChange={(event) => setCustomTimeInput(event.target.value)}
+                  placeholder={formatCandidateTime(baseNudgeTime)}
+                  type="text"
+                  value={customTimeInput}
+                />
+                <button
+                  className="mini-nudge-button strong"
+                  disabled={isBusy || isCapturing || parseTimestampInput(customTimeInput) === null}
+                  onClick={() => {
+                    triggerCustomCapture(parseTimestampInput(customTimeInput));
+                    setCustomTimeInput("");
+                  }}
+                  title="按输入时间点补抽一帧"
+                  type="button"
+                >
+                  {isCapturing ? <Loader2 className="spin" size={12} /> : <Camera size={12} />}
+                  抽帧
+                </button>
+              </div>
+            )}
+          </div>
           {needsReplacement && (
             overflow === 1 && otherSelectedFrames.length > 0 ? (
-              <label className="review-replacement">
-                已达上限，替换哪张图？
-                <select disabled={isBusy} value={replaceFrameId} onChange={(event) => setReplaceFrameId(event.target.value)}>
-                  <option value="">选择已选图片</option>
-                  {otherSelectedFrames.map((frame) => <option key={frame.id} value={frame.id}>{frame.label}</option>)}
-                </select>
-              </label>
+              <div className="review-replacement-panel">
+                <label className="review-replacement">
+                  已达上限，替换哪张图？
+                  <select disabled={isBusy} value={replaceFrameId} onChange={(event) => setReplaceFrameId(event.target.value)}>
+                    <option value="">选择已选图片</option>
+                    {otherSelectedFrames.map((frame) => <option key={frame.id} value={frame.id}>{frame.label}</option>)}
+                  </select>
+                </label>
+                <div className="quick-swap-list" aria-label="一键跨章换图">
+                  {otherSelectedFrames.map((frame) => (
+                    <button
+                      className="quick-swap-chip"
+                      disabled={isBusy || isSaving}
+                      key={frame.id}
+                      onClick={() => onSave(paragraph.id, body, selectedFrameIds, "edited", frame.id)}
+                      title={`一键移除「${frame.label}」并保存当前选图`}
+                      type="button"
+                    >
+                      {frame.path && <img alt="" src={`/api/jobs/${jobId}/assets/${frame.path}`} />}
+                      <span>换掉：{frame.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             ) : <p className="field-hint">请减少选图后再保存。</p>
           )}
           {candidates.length === 0 ? (
@@ -332,8 +545,11 @@ function ReviewParagraphEditor({
               {candidates.map((candidate) => {
                 const isSelected = selectedSet.has(candidate.id);
                 const canSetAsChapterFrame = !isSelected && selectedFrameIds.length <= 1;
-                const selectLabel = selectedFrameIds.length ? "替换本章配图" : "选为本章配图";
-                const select = () => setSelectedFrameIds([candidate.id]);
+                const willInstantSave = Math.max(0, otherSelectedFrames.length + 1 - frameLimit) === 0;
+                const selectLabel = selectedFrameIds.length
+                  ? (willInstantSave ? "一键替换配图" : "替换本章配图")
+                  : (willInstantSave ? "一键选为配图" : "选为本章配图");
+                const select = () => applyChapterFrame(candidate.id);
                 return (
                   <article
                     className={`frame-candidate-card ${isSelected ? "selected" : ""} ${candidate.rejected ? "rejected" : ""}`}
@@ -354,7 +570,10 @@ function ReviewParagraphEditor({
                         aria-label={`放大预览 ${formatCandidateTime(candidate.time)}`}
                         className="frame-candidate-zoom"
                         onClick={() => onPreviewCandidate({
-                          candidate, select: canSetAsChapterFrame ? select : undefined, selectLabel
+                          candidate,
+                          chapterCandidates: candidates,
+                          select: canSetAsChapterFrame ? select : undefined,
+                          selectLabel
                         })}
                         title="放大预览"
                         type="button"
@@ -407,6 +626,39 @@ function ReviewParagraphEditor({
       </div>
     </section>
   );
+}
+
+function paragraphNeedsAttention(
+  paragraph: ReviewDraftParagraph,
+  candidatesByChapter: Map<number, FrameCandidate[]>
+): boolean {
+  if (!paragraph.evidence_reference_valid || paragraph.unsupported_numeric_claims.length > 0) {
+    return true;
+  }
+  const selectedIds = new Set(paragraph.selected_frame_ids);
+  const candidates = candidatesByChapter.get(paragraph.chapter_index) ?? [];
+  return candidates.some((candidate) => selectedIds.has(candidate.id) && candidate.risk_flags.length > 0);
+}
+
+function parseTimestampInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  const parts = trimmed.split(":").map((part) => Number(part));
+  if (parts.some((value) => Number.isNaN(value) || value < 0)) {
+    return null;
+  }
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
 }
 
 function findChunkForChapterContext(
