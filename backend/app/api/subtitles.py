@@ -219,16 +219,6 @@ def create_subtitles_router(
             raise HTTPException(status_code=400, detail="Source video is missing. This job cannot regenerate frames.")
         with job_mutation(job_id):
             ensure_job_can_queue(job_id)
-            try:
-                apply_pending_transcript_correction(job_dir)
-            except (TranscriptCorrectionError, FileNotFoundError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            assert_current_operation_lease()
-            (job_dir / SUBTITLES_PENDING_MARKER).unlink(missing_ok=True)
-            stale_note_chunks = job_dir / "note_chunks"
-            if stale_note_chunks.exists():
-                shutil.rmtree(stale_note_chunks)
-
             metadata = read_job_metadata(job_dir)
             config = build_note_generation_config(
                 note_api_key=request.note_api_key,
@@ -244,6 +234,15 @@ def create_subtitles_router(
                 frame_limit=request.frame_limit,
                 original_filename=str(metadata.get("original_filename") or "video"),
             )
+            try:
+                apply_pending_transcript_correction(job_dir)
+            except (TranscriptCorrectionError, FileNotFoundError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            assert_current_operation_lease()
+            (job_dir / SUBTITLES_PENDING_MARKER).unlink(missing_ok=True)
+            stale_note_chunks = job_dir / "note_chunks"
+            if stale_note_chunks.exists():
+                shutil.rmtree(stale_note_chunks)
             queue_job_state(job_id, step="等待重新生成笔记", progress=62)
             enqueue_serialized(
                 background_tasks,

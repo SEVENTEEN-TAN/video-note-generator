@@ -32,7 +32,8 @@ type ReviewWorkflow = {
     paragraphId: string,
     body: string,
     selectedFrameIds: string[],
-    status: ReviewDraftParagraphStatus
+    status: ReviewDraftParagraphStatus,
+    replaceFrameId?: string
   ) => Promise<void>;
 };
 
@@ -73,6 +74,10 @@ export function useReviewWorkflow({
     }
     const requestJobId = job.job_id;
     const requestEpoch = operationEpochRef.current;
+    if (frameCandidateIndex && reviewDraft && (!previewVersionId || reviewDraft.note_version_id === previewVersionId)) {
+      setIsFrameReviewOpen(true);
+      return;
+    }
     const loaded = await loadManualReview(previewVersionId || undefined);
     if (!isCurrentRequest(requestJobId, requestEpoch)) {
       return;
@@ -100,7 +105,8 @@ export function useReviewWorkflow({
     paragraphId: string,
     body: string,
     selectedFrameIds: string[],
-    status: ReviewDraftParagraphStatus
+    status: ReviewDraftParagraphStatus,
+    replaceFrameId?: string
   ) {
     if (!job?.job_id) {
       return;
@@ -115,7 +121,8 @@ export function useReviewWorkflow({
         {
           body,
           selected_frame_ids: selectedFrameIds,
-          status
+          status,
+          replace_frame_id: replaceFrameId
         },
         job,
         previewVersionId || undefined
@@ -149,7 +156,7 @@ export function useReviewWorkflow({
     }
   }
 
-  const openFrameReview = useCallback(() => setIsFrameReviewOpen(true), []);
+  const openFrameReview = () => { void handleManualReview(); };
   const closeFrameReview = useCallback(() => setIsFrameReviewOpen(false), []);
 
   return {

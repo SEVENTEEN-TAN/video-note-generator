@@ -82,9 +82,9 @@ def build_quality_report(job_dir: Path) -> QualityReport:
             section_issue_types.append("missing_chapter_frame")
             issues.append(
                 QualityIssue(
-                    severity="warning",
+                    severity="info",
                     type="missing_chapter_frame",
-                    message="Chapter has no selected frame.",
+                    message="Chapter is text-only.",
                     chapter_index=section.index,
                 )
             )
@@ -169,13 +169,15 @@ def invalidate_quality_report(job_dir: Path) -> None:
 
 
 def render_quality_report_markdown(report: QualityReport) -> str:
+    has_frames = any(chapter.selected_frame_count > 0 for chapter in report.chapter_reports)
+    frame_score = f"`{report.scores.frames:.2f}`" if has_frames else "Text-only"
     lines = [
         "# Quality Report",
         "",
         f"- Status: `{report.status}`",
         f"- Coverage: `{report.scores.coverage:.2f}`",
         f"- Structure: `{report.scores.structure:.2f}`",
-        f"- Frames: `{report.scores.frames:.2f}`",
+        f"- Frames: {frame_score}",
         f"- Stability: `{report.scores.stability:.2f}`",
         f"- Evidence: `{report.scores.evidence:.2f}`",
         "",
@@ -354,21 +356,23 @@ def _append_candidate_visual_issues(
         "overexposed": "overexposed",
         "low_contrast": "low contrast",
         "blurry_frame": "possibly blurry",
+        "outside_chapter": "outside the chapter's time range",
+        "anchor_mismatch": "too far from the subtitle cue",
         "transition_frame": "possibly captured during a transition or rapid animation",
     }
     for candidate in index.candidates:
         selected = (
             candidate.id in selected_frame_ids
             if selected_frame_ids is not None
-            else candidate.selected
+            else candidate.selected and not candidate.rejected
         )
-        if not selected or candidate.rejected:
+        if not selected:
             continue
         visual_flags = [flag for flag in candidate.risk_flags if flag in labels]
         if not visual_flags:
             continue
         severe = any(
-            flag in {"black_frame", "white_frame", "transition_frame"}
+            flag in {"black_frame", "white_frame", "transition_frame", "outside_chapter", "anchor_mismatch"}
             for flag in visual_flags
         )
         issues.append(
@@ -469,7 +473,6 @@ def _score_report(
 ) -> QualityScores:
     chapter_count = max(1, len(chapters))
     low_coverage = sum("low_chapter_coverage" in chapter.issues for chapter in chapters)
-    missing_frames = sum("missing_chapter_frame" in chapter.issues for chapter in chapters)
     missing_refs = sum("missing_timestamp_reference" in chapter.issues for chapter in chapters)
     duplicate_frames = sum(issue.type == "duplicate_frame_reference" for issue in issues)
     visual_frame_risks = sum(issue.type == "selected_frame_visual_risk" for issue in issues)
@@ -489,7 +492,6 @@ def _score_report(
     structure = _clamp01(1.0 if sections else 0.0)
     frames = _clamp01(
         1.0
-        - (missing_frames / chapter_count) * 0.6
         - min(0.4, duplicate_frames * 0.2)
         - min(0.6, visual_frame_risks * 0.2)
     )
@@ -517,7 +519,9 @@ def _status_from_scores(scores: QualityScores, issues: list[QualityIssue]) -> st
         scores.evidence,
     ) < 0.5:
         return "needs_attention"
-    if issues or min(scores.coverage, scores.frames, scores.stability, scores.evidence) < 0.8:
+    if any(issue.type != "missing_chapter_frame" for issue in issues) or min(
+        scores.coverage, scores.frames, scores.stability, scores.evidence
+    ) < 0.8:
         return "review_recommended"
     return "ready"
 

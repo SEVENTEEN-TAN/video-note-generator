@@ -1,7 +1,9 @@
+from threading import Barrier
+
 import pytest
 
 from backend.app import llm, note_chunks
-from backend.app.models import JobConfig, NoteDraft, NoteLanguage, TranscriptSegment, TranscriptionMode
+from backend.app.models import Chapter, JobConfig, NoteDraft, NoteLanguage, TranscriptSegment, TranscriptionMode
 from backend.app.task_debug_log import TaskDebugLog
 
 
@@ -107,3 +109,46 @@ def test_regeneration_rejects_truncated_transcript_before_changing_saved_chunks(
 
     assert draft_path.read_bytes() == original_draft
     assert note_chunks.chunk_index_path(tmp_path).read_bytes() == original_index
+
+
+def test_regeneration_preserves_saved_chunk_on_provider_failure(tmp_path, monkeypatch) -> None:
+    segments = [TranscriptSegment(start=0, end=1, text="Original explanation")]
+    note_chunks.save_note_chunks(tmp_path, segments, [
+        llm.NoteChunkResult(segments, NoteDraft(title="Original")),
+    ])
+
+    def unavailable(*_args, **_kwargs):
+        raise llm.LLMRequestError("provider unavailable")
+
+    monkeypatch.setattr(note_chunks, "call_note_model", unavailable)
+    with pytest.raises(llm.LLMRequestError, match="provider unavailable"):
+        note_chunks.regenerate_chunk_and_reduce(tmp_path, note_config(), 1, segments, "chunk_001", "system")
+
+    assert note_chunks.load_chunk_draft(tmp_path, "chunk_001").title == "Original"
+    assert note_chunks.load_note_chunk_index(tmp_path).chunks[0].status == "succeeded"
+
+
+def test_parallel_chunks_keep_transcript_order_and_recover_omitted_chapters(tmp_path, monkeypatch) -> None:
+    parallel = Barrier(3, timeout=5)
+    segments = [TranscriptSegment(start=i * 60, end=i * 60 + 1, text=f"Point {i}") for i in range(4)]
+
+    def fake_call(_config, messages, **kwargs):
+        context = kwargs["debug_context"]
+        if context == "note-reduce":
+            return NoteDraft(title="Synthesis", chapters=[Chapter(title="First only", start_time=0, end_time=1)])
+        index = int(context.split("-")[2]) - 1
+        segment = segments[index]
+        if index:
+            assert "Adjacent context for continuity" in messages[-1]["content"]
+            parallel.wait()
+        return NoteDraft(title=f"Part {index}", chapters=[
+            Chapter(title=f"Chapter {index}", start_time=segment.start, end_time=segment.end),
+        ])
+
+    monkeypatch.setattr(llm, "call_note_model", fake_call)
+    draft, leaves = llm.generate_chunked_note_draft_with_chunks(
+        note_config(), 181, segments, "system", debug_log=TaskDebugLog(tmp_path)
+    )
+
+    assert [leaf.segments[0] for leaf in leaves] == segments
+    assert [chapter.title for chapter in draft.chapters] == [f"Chapter {index}" for index in range(4)]

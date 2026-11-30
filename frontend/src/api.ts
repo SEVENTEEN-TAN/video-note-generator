@@ -409,6 +409,7 @@ export async function updateReviewDraftParagraph(
     body: string;
     selected_frame_ids: string[];
     status: ReviewDraftParagraphStatus;
+    replace_frame_id?: string;
   },
   revision: JobRevisionGuard,
   versionId?: string

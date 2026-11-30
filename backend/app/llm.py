@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Literal
 
@@ -18,6 +21,12 @@ from .models import (
     NoteLanguage,
     NoteStyle,
     TranscriptSegment,
+)
+from .resource_scheduler import (
+    NOTE_CHUNK_WORKERS,
+    ProcessingResource,
+    ResourceWaitCancelled,
+    processing_resources,
 )
 from .task_debug_log import TaskDebugLog
 from .time_utils import seconds_to_hhmmss
@@ -88,6 +97,11 @@ MAX_COMPACT_MARKDOWN_LINES = 8
 MAX_COMPACT_MARKDOWN_LINE_CHARS = 90
 MAX_PRIOR_CONTEXT_CHARS = 4_000
 MAX_PRIOR_CONTEXT_TITLE_CHARS = 120
+NOTE_SYSTEM_PROMPT = (
+    "You are a professional video content editor, course note writer, and knowledge management expert. "
+    "You must write only from the transcript. Do not invent facts. "
+    "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
+)
 NOTE_MODEL_TIMEOUT_SECONDS = 180.0
 NOTE_CHUNK_MAX_TOKENS = 8_192
 NOTE_REDUCE_MAX_TOKENS = 8_192
@@ -146,7 +160,7 @@ Return only valid JSON with this shape:
     {
       "time": 12.0,
       "segment_id": "SEG_000010000_000015000_1a2b3c4d",
-      "reason": "why this frame illustrates the note",
+      "reason": "specific learning point this screenshot could illustrate, in the note language",
       "chapter_index": 0
     }
   ],
@@ -162,6 +176,15 @@ TIMESTAMP_FIELD_INSTRUCTION = (
     'for example 9419.0, not "02:36:59". Use display ranges like "00:00:03 - 00:00:08" only in quote_times. '
     "Copy start_segment_id, end_segment_id, and segment_id exactly from the transcript segment labels. "
     "Segment IDs are authoritative; timestamps are compatibility hints."
+)
+
+
+VISUAL_ANCHOR_INSTRUCTION = (
+    "Tie each key moment to a specific point in its chapter. "
+    "Prefer subtitle cues where a formula, diagram, code step, or result is being shown or explained. "
+    "Use the segment closest to that cue and name the learning point in the reason. "
+    "The transcript alone cannot verify the screen, so do not claim that a screenshot contains particular details. "
+    "Leave chapters without useful visual cues unillustrated. Return an empty key_moments list if none qualify."
 )
 
 
@@ -222,13 +245,13 @@ Video filename: {original_filename}
 Video duration: {duration_text}
 Target note language: {note_language}. {language_instruction}
 {style_guidance}
-Maximum key moments for frame extraction: {frame_limit}
+Maximum candidate visual cues: {max(3, frame_limit)}
 
 Transcript with timestamps:
 {chr(10).join(transcript_lines)}
 
 Create a professional video note. Use only facts from the transcript. Preserve useful timestamps.
-Choose key moments that can work as visual illustrations.
+{VISUAL_ANCHOR_INSTRUCTION}
 Also estimate a sensible recommended_frame_count between 1 and {frame_limit}.
 Prefer fewer high-signal frames over repetitive frames.
 Keep key_moments length <= {frame_limit}.
@@ -333,10 +356,10 @@ def anchor_note_draft_to_segments(
             ),
             None,
         )
-        if containing_chapter is not None:
+        if chapter_index is None or not (
+            chapters[chapter_index].start_time <= timestamp <= chapters[chapter_index].end_time
+        ):
             chapter_index = containing_chapter
-        elif chapter_index is not None and not (0 <= chapter_index < len(chapters)):
-            chapter_index = None
 
         moments.append(
             moment.model_copy(
@@ -858,11 +881,7 @@ def generate_note_draft(
     segments: list[TranscriptSegment],
     debug_log: TaskDebugLog | None = None,
 ) -> NoteDraft:
-    system_prompt = (
-        "You are a professional video content editor, course note writer, and knowledge management expert. "
-        "You must write only from the transcript. Do not invent facts. "
-        "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
-    )
+    system_prompt = NOTE_SYSTEM_PROMPT
     user_prompt = build_transcript_prompt(
         config.original_filename,
         duration,
@@ -915,26 +934,54 @@ def generate_chunked_note_draft_with_chunks(
     segments: list[TranscriptSegment],
     system_prompt: str,
     debug_log: TaskDebugLog | None = None,
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[NoteDraft, list[NoteChunkResult]]:
     """Return the final draft and every retry leaf with its source and status."""
     chunk_token_budget = note_chunk_transcript_budget_tokens(config)
     chunks = chunk_segments(segments, max_chars=chunk_token_budget * 4, max_tokens=chunk_token_budget)
-    results: list[NoteChunkResult] = []
-    for index, chunk in enumerate(chunks, start=1):
-        prior_context = _build_prior_context([result.draft for result in results])
-        results.extend(
-            _transcribe_note_chunk_with_retry(
-                config=config,
-                duration=duration,
-                system_prompt=system_prompt,
-                chunk=chunk,
-                chunk_index=index,
-                chunk_count=len(chunks),
-                prior_context=prior_context,
-                debug_log=debug_log,
-            )
-        )
+    def check_cancelled() -> None:
+        if is_cancelled and is_cancelled():
+            raise LLMError("Note generation was cancelled.")
+
+    def generate_chunk(index: int, prior_context: str) -> list[NoteChunkResult]:
+        try:
+            with processing_resources.acquire(ProcessingResource.note_map, is_cancelled=is_cancelled):
+                check_cancelled()
+                return _transcribe_note_chunk_with_retry(
+                    config=config,
+                    duration=duration,
+                    system_prompt=system_prompt,
+                    chunk=chunks[index],
+                    chunk_index=index + 1,
+                    chunk_count=len(chunks),
+                    prior_context=prior_context,
+                    adjacent_context=build_adjacent_transcript_context(chunks, index),
+                    debug_log=debug_log,
+                    is_cancelled=is_cancelled,
+                )
+        except ResourceWaitCancelled as exc:
+            raise LLMError("Note generation was cancelled.") from exc
+
+    check_cancelled()
+    results = generate_chunk(0, "") if chunks else []
+    if len(chunks) > 1:
+        with ThreadPoolExecutor(max_workers=NOTE_CHUNK_WORKERS) as pool:
+            for start in range(1, len(chunks), NOTE_CHUNK_WORKERS):
+                check_cancelled()
+                prior_context = _build_prior_context([result.draft for result in results])
+                batch = [
+                    pool.submit(copy_context().run, generate_chunk, index, prior_context)
+                    for index in range(start, min(start + NOTE_CHUNK_WORKERS, len(chunks)))
+                ]
+                for future in batch:
+                    results.extend(future.result())
+    check_cancelled()
+    for result in results:
+        result.draft = anchor_note_draft_to_segments(result.draft, result.segments, duration)
     chunk_drafts = [result.draft for result in results]
+    if len(chunk_drafts) == 1 and results[0].status == "succeeded":
+        return chunk_drafts[0], results
     if debug_log:
         reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt, debug_log=debug_log)
     else:
@@ -982,8 +1029,10 @@ def _transcribe_note_chunk_with_retry(
     chunk_index: int,
     chunk_count: int,
     prior_context: str = "",
+    adjacent_context: str = "",
     debug_log: TaskDebugLog | None = None,
     debug_suffix: str = "",
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> list[NoteChunkResult]:
     """Transcribe one chunk; on failure, binary-split and retry each half.
 
@@ -991,6 +1040,8 @@ def _transcribe_note_chunk_with_retry(
     Splitting the chunk into halves lets the clean half through while
     keeping the offending half isolated.
     """
+    if is_cancelled and is_cancelled():
+        raise LLMError("Note generation was cancelled.")
     debug_context = f"note-chunk-{chunk_index}-of-{chunk_count}{debug_suffix}"
     kwargs: dict[str, object] = {"max_tokens": config.note_max_output_tokens}
     if debug_log:
@@ -1008,6 +1059,7 @@ def _transcribe_note_chunk_with_retry(
             note_style=config.note_style.value,
             extras=config.extras,
             prior_context=prior_context,
+            adjacent_context=adjacent_context,
         )
         return [
             NoteChunkResult(
@@ -1046,8 +1098,10 @@ def _transcribe_note_chunk_with_retry(
                 chunk_index=chunk_index,
                 chunk_count=chunk_count,
                 prior_context=prior_context,
+                adjacent_context=adjacent_context,
                 debug_log=debug_log,
                 debug_suffix=f"{debug_suffix}-left",
+                is_cancelled=is_cancelled,
             )
             results.extend(left_results)
             right_prior_context = "\n".join(
@@ -1062,8 +1116,10 @@ def _transcribe_note_chunk_with_retry(
                     chunk_index=chunk_index,
                     chunk_count=chunk_count,
                     prior_context=right_prior_context,
+                adjacent_context=adjacent_context,
                     debug_log=debug_log,
                     debug_suffix=f"{debug_suffix}-right",
+                    is_cancelled=is_cancelled,
                 )
             )
             return results
@@ -1160,7 +1216,8 @@ def reduce_note_drafts(
 ) -> NoteDraft:
     reduce_prompt = build_reduce_prompt(config, duration, partials)
     input_budget = note_input_budget_tokens(config)
-    if estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(reduce_prompt) > input_budget:
+    compact = estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(reduce_prompt) > input_budget
+    if compact:
         reduce_prompt = build_reduce_prompt(config, duration, partials, compact=True)
     if estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(reduce_prompt) > input_budget:
         if debug_log:
@@ -1176,7 +1233,7 @@ def reduce_note_drafts(
         kwargs["debug_log"] = debug_log
         kwargs["debug_context"] = "note-reduce"
     try:
-        return call_note_model(
+        reduced = call_note_model(
             config,
             [
                 {"role": "system", "content": system_prompt},
@@ -1193,6 +1250,38 @@ def reduce_note_drafts(
                 error=str(exc),
             )
         return merge_partial_note_drafts(config, partials)
+
+    source_chapters = [chapter for draft in partials for chapter in draft.chapters]
+    missing_coverage = any(
+        not any(
+            final.start_time <= (source.start_time + source.end_time) / 2 <= final.end_time
+            for final in reduced.chapters
+        )
+        for source in source_chapters
+    )
+    if compact or missing_coverage:
+        if debug_log:
+            debug_log.event(
+                "reduce_note_drafts", "preserving_source_chapters",
+                compact=compact, missing_coverage=missing_coverage,
+            )
+        source = merge_partial_note_drafts(config, partials)
+        reduced = reduced.model_copy(update={
+            "chapters": source.chapters,
+            "key_moments": source.key_moments,
+            "recommended_frame_count": source.recommended_frame_count,
+            "markdown_body": source.markdown_body or reduced.markdown_body,
+        })
+    else:
+        key_moments = {
+            (moment.segment_id or round(moment.time, 3)): moment for moment in reduced.key_moments
+        }
+        for partial in partials:
+            for moment in partial.key_moments:
+                key = moment.segment_id or round(moment.time, 3)
+                key_moments[key] = moment.model_copy(update={"chapter_index": None})
+        reduced = reduced.model_copy(update={"key_moments": list(key_moments.values())})
+    return reduced
 
 
 def merge_partial_note_drafts(config: NoteGenerationConfig, partials: list[NoteDraft]) -> NoteDraft:
@@ -1217,8 +1306,6 @@ def merge_partial_note_drafts(config: NoteGenerationConfig, partials: list[NoteD
         chapter_offset = len(chapters)
         chapters.extend(draft.chapters)
         for moment in draft.key_moments:
-            if len(key_moments) >= frame_limit:
-                break
             chapter_index = moment.chapter_index
             if chapter_index is not None:
                 chapter_index += chapter_offset
@@ -1260,6 +1347,17 @@ def _dedupe_text(items: list[str], limit: int | None = None) -> list[str]:
     return result
 
 
+def build_adjacent_transcript_context(chunks: list[list[TranscriptSegment]], index: int) -> str:
+    parts: list[str] = []
+    if index > 0:
+        tail = render_transcript_lines(chunks[index - 1][-4:])
+        parts.append("Previous chunk:\n" + "\n".join(tail)[-1200:])
+    if index + 1 < len(chunks):
+        head = render_transcript_lines(chunks[index + 1][:4])
+        parts.append("Next chunk:\n" + "\n".join(head)[:1200])
+    return "\n\n".join(parts)
+
+
 def build_chunk_prompt(
     original_filename: str,
     duration: float | None,
@@ -1276,7 +1374,7 @@ def build_chunk_prompt(
     transcript = "\n".join(render_transcript_lines(segments))
     duration_text = seconds_to_hhmmss(duration or 0) if duration else "unknown"
     style_guidance = build_style_guidance(note_style, extras)
-    per_chunk_moments = max(1, min(3, frame_limit))
+    per_chunk_moments = max(3, frame_limit) if chunk_count == 1 else 3
     context_block = (
         f"\nPrior context (summaries, takeaways, and actions from earlier chunks):\n{prior_context}\n"
         if prior_context
@@ -1296,11 +1394,12 @@ Target note language: {note_language}
 {context_block}
 {adjacent_context_block}
 
-Create compact professional notes for only this transcript chunk.
+Create professional notes for only this transcript chunk, following the requested level of detail.
 Use absolute timestamps exactly as shown. Do not invent facts from other chunks.
 Do not repeat content already covered in prior context. Build on it instead.
 Use adjacent context only to keep continuity with the previous and next chunk; rewrite only this transcript chunk.
 Choose at most {per_chunk_moments} key moments.
+{VISUAL_ANCHOR_INSTRUCTION}
 {TIMESTAMP_FIELD_INSTRUCTION}
 
 Transcript with timestamps:
@@ -1331,6 +1430,7 @@ Maximum final key moments: {config.frame_limit}
 
 The full transcript was processed in chunks to avoid wasting tokens. Merge these partial notes into one coherent final video note.
 Keep chapter timestamps absolute. Remove duplicate points. Keep the strongest key moments only.
+Cover the beginning, middle, and end. Preserve source-supported definitions, steps, units, and conclusions from every partial.
 {TIMESTAMP_FIELD_INSTRUCTION}
 
 Partial notes JSON:

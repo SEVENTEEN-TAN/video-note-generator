@@ -5,14 +5,16 @@ import json
 import re
 import shutil
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from uuid import uuid4
 
 from .atomic_io import atomic_replace_directory, atomic_write_json, atomic_write_text
-from .frame_candidates import load_frame_candidate_index
+from .frame_candidates import load_frame_candidate_index, resolve_review_frame_selection, review_frame_limit
+from .markdown import render_note_markdown
 from .models import FrameCandidate, ReviewDraft
 from .note_evidence import audit_review_draft_evidence
-from .note_versions import get_note_version, load_note_version_index, resolve_job_relative_path
+from .note_versions import get_note_version, load_note_version_draft, load_note_version_index, resolve_job_relative_path
 from .operation_leases import assert_current_operation_lease
 from .review_drafts import load_review_draft, upgrade_review_draft_evidence, write_review_draft
 from .time_utils import seconds_to_hhmmss
@@ -24,6 +26,7 @@ FINALIZATION_STAGING_PATH = Path("review") / "finalization_staging"
 IMAGE_LINE_PATTERN = re.compile(r"^\s*!\[[^\]]*]\([^)]+\)\s*$")
 HEADING_PATTERN = re.compile(r"^###\s+")
 TIME_RANGE_PATTERN = re.compile(r"`?\d{2}:\d{2}:\d{2}\s+-\s+\d{2}:\d{2}:\d{2}`?")
+RECOVERABLE_FINALIZATION_STATUSES = {"prepared", "note_committed", "completed"}
 
 
 def mark_note_review_pending(job_dir: Path) -> None:
@@ -35,17 +38,18 @@ def is_note_review_pending(job_dir: Path) -> bool:
     return (job_dir / NOTE_REVIEW_PENDING_MARKER).exists()
 
 
+def is_review_finalization_in_progress(job_dir: Path) -> bool:
+    manifest = _load_finalization_manifest(job_dir) if is_note_review_pending(job_dir) else None
+    return manifest is not None and manifest.get("status") in RECOVERABLE_FINALIZATION_STATUSES
+
+
 def finalize_reviewed_note(job_dir: Path, version_id: str | None = None) -> None:
     assert_current_operation_lease()
     marker = job_dir / NOTE_REVIEW_PENDING_MARKER
     if not marker.exists():
         raise PermissionError("note review is not pending.")
     existing_manifest = _load_finalization_manifest(job_dir)
-    if existing_manifest is not None and existing_manifest.get("status") in {
-        "prepared",
-        "note_committed",
-        "completed",
-    }:
+    if existing_manifest is not None and existing_manifest.get("status") in RECOVERABLE_FINALIZATION_STATUSES:
         _commit_prepared_finalization(job_dir, existing_manifest, version_id)
         return
 
@@ -63,8 +67,9 @@ def finalize_reviewed_note(job_dir: Path, version_id: str | None = None) -> None
                 "The transcript changed after the review draft was created. Reload or regenerate the review draft before finalizing."
             )
     selected = _selected_candidates_from_review_draft(job_dir, review_draft) if review_draft else _selected_candidates(job_dir)
-    if not selected:
-        raise ValueError("No selected frame candidates.")
+    frame_limit = review_frame_limit(job_dir, version_id)
+    if len(selected) > frame_limit:
+        raise ValueError(f"已选 {len(selected)} 张关键帧，超过 {frame_limit} 张上限。请减少选图后重新定稿。")
     manifest = _prepare_finalization(job_dir, version_id, source_note, review_draft, selected)
     _commit_prepared_finalization(job_dir, manifest, version_id)
 
@@ -95,11 +100,22 @@ def _prepare_finalization(
     staged_frames.mkdir(parents=True)
     try:
         frame_map = _stage_selected_frames(job_dir, selected, staged_frames)
-        final_note = (
-            _render_note_with_review_draft(source_note, review_draft, selected, frame_map)
-            if review_draft
-            else _render_note_with_selected_frames(source_note, selected, frame_map)
-        )
+        structured = load_note_version_draft(job_dir, version_id)
+        if review_draft is not None and structured is not None:
+            frames_by_chapter: dict[int, list[FrameCandidate]] = defaultdict(list)
+            for candidate in selected:
+                frames_by_chapter[candidate.chapter_index].append(candidate)
+            final_note = render_note_markdown(structured, reviewed_chapters={
+                paragraph.chapter_index: (
+                    _candidate_markdown_lines(frames_by_chapter[paragraph.chapter_index], frame_map),
+                    paragraph.body.strip(),
+                )
+                for paragraph in review_draft.paragraphs
+            })
+        elif review_draft is not None:
+            final_note = _render_note_with_review_draft(source_note, review_draft, selected, frame_map)
+        else:
+            final_note = _render_note_with_selected_frames(source_note, selected, frame_map)
         atomic_write_text(temporary / "note.md", final_note, encoding="utf-8-sig")
         if review_draft is not None:
             finalized_review_draft = review_draft.model_copy(
@@ -229,17 +245,12 @@ def _selected_candidates_from_review_draft(job_dir: Path, draft: ReviewDraft | N
     if draft is None:
         return _selected_candidates(job_dir)
     index = load_frame_candidate_index(job_dir)
-    if index is None:
-        raise FileNotFoundError("Frame candidates are not available.")
-    candidate_by_id = {candidate.id: candidate for candidate in index.candidates}
-    selected_ids: list[str] = []
-    for paragraph in draft.paragraphs:
-        selected_ids.extend(paragraph.selected_frame_ids)
-    missing_ids = [candidate_id for candidate_id in selected_ids if candidate_id not in candidate_by_id]
-    if missing_ids:
-        raise FileNotFoundError(f"Selected frame candidate is missing: {missing_ids[0]}")
     return sorted(
-        [candidate_by_id[candidate_id] for candidate_id in selected_ids],
+        [
+            candidate
+            for paragraph in draft.paragraphs
+            for candidate in resolve_review_frame_selection(index, paragraph.chapter_index, paragraph.selected_frame_ids)
+        ],
         key=lambda candidate: (candidate.chapter_index, candidate.time, candidate.id),
     )
 
@@ -256,8 +267,8 @@ def _render_note_with_selected_frames(
     rendered: list[str] = []
     current_chapter = -1
     inserted_chapters: set[int] = set()
-    for line in note_text.splitlines():
-        if HEADING_PATTERN.match(line):
+    for line, chapter_heading in _iter_note_lines(note_text):
+        if chapter_heading:
             current_chapter += 1
         if _is_existing_frame_line(line):
             continue
@@ -283,8 +294,8 @@ def _render_note_with_review_draft(
     current_chapter = -1
     inserted_chapters: set[int] = set()
     skipping_old_body = False
-    for line in note_text.splitlines():
-        if HEADING_PATTERN.match(line):
+    for line, chapter_heading in _iter_note_lines(note_text):
+        if chapter_heading:
             current_chapter += 1
             skipping_old_body = False
             rendered.append(line)
@@ -312,6 +323,19 @@ def _render_note_with_review_draft(
     return "\n".join(rendered).rstrip() + "\n"
 
 
+def _iter_note_lines(note_text: str) -> Iterator[tuple[str, bool]]:
+    lines = note_text.splitlines()
+    for index, line in enumerate(lines):
+        following = index + 1
+        if HEADING_PATTERN.match(line):
+            while following < len(lines) and not lines[following].strip():
+                following += 1
+            is_chapter = following < len(lines) and TIME_RANGE_PATTERN.fullmatch(lines[following].strip())
+            yield line, bool(is_chapter)
+        else:
+            yield line, False
+
+
 def _is_existing_frame_line(line: str) -> bool:
     if IMAGE_LINE_PATTERN.match(line):
         return True
@@ -323,13 +347,14 @@ def _candidate_markdown_lines(candidates: list[FrameCandidate], frame_map: dict[
     lines: list[str] = []
     for candidate in candidates:
         frame_path = frame_map[candidate.id]
-        reason = candidate.reason.replace("]", ")").strip() or "Selected frame"
+        reason = " ".join(candidate.reason.replace("[", "(").replace("]", ")").split()) or "Selected frame"
+        provenance = "字幕定位" if candidate.source == "note_key_moment" else "章节抽样"
         lines.extend(
             [
                 "",
                 f"![{reason}]({frame_path})",
                 "",
-                f"> 关键帧：`{seconds_to_hhmmss(candidate.time)}`：{reason}",
+                f"> 关键帧：`{seconds_to_hhmmss(candidate.time)}`（{provenance}）：{reason}",
                 "",
             ]
         )

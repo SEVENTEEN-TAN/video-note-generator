@@ -359,7 +359,10 @@ def test_create_zip_includes_selected_note_versions_with_relative_frames(tmp_pat
         version_dir = job_dir / "note_versions" / version_id
         frames_dir = version_dir / "frames"
         frames_dir.mkdir(parents=True)
-        (version_dir / "note.md").write_text(f"# {version_id}\n\n![frame](frames/frame_001.jpg)", encoding="utf-8")
+        (version_dir / "note.md").write_text(
+            f"# {version_id}\n\n![frame](frames/frame_001.jpg)\n\n[subtitles.md](subtitles.md)",
+            encoding="utf-8",
+        )
         (version_dir / "draft.json").write_text(json.dumps({"title": version_id}), encoding="utf-8")
         (version_dir / "evidence.json").write_text(
             json.dumps({"transcript_sha256": version_id}),
@@ -393,11 +396,14 @@ def test_create_zip_includes_selected_note_versions_with_relative_frames(tmp_pat
         ),
     )
 
+    (job_dir / "subtitles.md").write_text("# Subtitles", encoding="utf-8")
     zip_path = create_zip(job_dir)
 
     with ZipFile(zip_path) as archive:
         names = set(archive.namelist())
+        assert b"[subtitles.md](../../subtitles.md)" in archive.read("notes/note_002/note.md")
 
+    assert "subtitles.md" in names
     assert "note.md" in names
     assert "notes/note_001/note.md" in names
     assert "notes/note_001/draft.json" in names
@@ -646,15 +652,21 @@ def test_new_note_version_hardlinks_compatible_existing_frames(tmp_path, monkeyp
     draft = NoteDraft(
         title="Reuse",
         summary="summary",
-        chapters=[Chapter(title="One", start_time=0, end_time=20)],
-        key_moments=[KeyMoment(time=5, reason="same", chapter_index=0)],
+        chapters=[
+            Chapter(title="One", start_time=0, end_time=20),
+            Chapter(title="Two", start_time=20, end_time=40),
+        ],
+        key_moments=[
+            KeyMoment(time=5.25, reason="same", chapter_index=0),
+            KeyMoment(time=26.5, reason="second concept", chapter_index=1),
+        ],
     )
 
     note_versions.create_note_version_from_draft(
         job_dir=tmp_path,
         video_path=video_path,
         draft=draft,
-        duration=20,
+        duration=40,
         config=config,
         version_id="note_001",
     )
@@ -662,11 +674,15 @@ def test_new_note_version_hardlinks_compatible_existing_frames(tmp_path, monkeyp
         job_dir=tmp_path,
         video_path=video_path,
         draft=draft,
-        duration=20,
+        duration=40,
         config=config,
         version_id="note_002",
     )
 
+    stored = note_versions.load_note_version_draft(tmp_path)
+    assert [moment.time for moment in stored.key_moments] == [5.25]
+    assert [moment.time for moment in stored.visual_anchors] == [5.25, 26.5]
+    assert all(moment.frame_path is None for moment in stored.visual_anchors)
     assert extracts == 1
     assert (tmp_path / "note_versions" / "note_002" / "frames" / "frame_001.jpg").read_bytes() == b"shared frame"
 

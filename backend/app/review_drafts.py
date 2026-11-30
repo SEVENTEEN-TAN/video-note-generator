@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .atomic_io import atomic_write_text
-from .frame_candidates import load_frame_candidate_index
+from .frame_candidates import load_frame_candidate_index, resolve_review_frame_selection, review_frame_limit
 from .llm import transcript_segment_id
 from .models import NoteDraft, ReviewDraft, ReviewDraftParagraph, ReviewSubtitleSegment, TranscriptPayload
 from .note_evidence import (
@@ -134,7 +134,7 @@ def get_or_build_review_draft(job_dir: Path, version_id: str | None = None) -> R
     if draft is not None and note_path.exists():
         note_text = note_path.read_text(encoding="utf-8-sig")
         source_hash = hashlib.sha256(note_text.encode("utf-8")).hexdigest()
-        if draft.source_note_sha256 == source_hash:
+        if source_hash in {draft.source_note_sha256, draft.finalized_note_sha256}:
             if draft.schema_version >= 2 and draft.source_transcript_sha256:
                 return draft
             return upgrade_review_draft_evidence(job_dir, draft, resolved)
@@ -172,16 +172,37 @@ def update_review_draft_paragraph(
     selected_frame_ids: list[str],
     status: str,
     version_id: str | None = None,
+    replace_frame_id: str | None = None,
 ) -> ReviewDraft:
     resolved = resolve_review_version_id(job_dir, version_id)
     draft = get_or_build_review_draft(job_dir, resolved)
+    if replace_frame_id is not None and not any(
+        item.id != paragraph_id and replace_frame_id in item.selected_frame_ids for item in draft.paragraphs
+    ):
+        raise ValueError("要替换的图片已不在其他章节的选图中，请刷新复核资料。")
     updated_paragraphs: list[ReviewDraftParagraph] = []
     found = False
     for paragraph in draft.paragraphs:
         if paragraph.id != paragraph_id:
+            if replace_frame_id is not None and replace_frame_id in paragraph.selected_frame_ids:
+                remaining = [frame_id for frame_id in paragraph.selected_frame_ids if frame_id != replace_frame_id]
+                paragraph = paragraph.model_copy(update={"selected_frame_ids": remaining})
             updated_paragraphs.append(paragraph)
             continue
         found = True
+        if selected_frame_ids:
+            resolve_review_frame_selection(load_frame_candidate_index(job_dir), paragraph.chapter_index, selected_frame_ids)
+        if replace_frame_id is not None and not set(selected_frame_ids).difference(paragraph.selected_frame_ids):
+            raise ValueError("请同时选择本章的新图片。")
+        if len(selected_frame_ids) > len(paragraph.selected_frame_ids) or replace_frame_id is not None:
+            other_count = sum(
+                frame_id != replace_frame_id
+                for item in draft.paragraphs if item.id != paragraph_id
+                for frame_id in item.selected_frame_ids
+            )
+            frame_limit = review_frame_limit(job_dir, resolved)
+            if other_count + len(selected_frame_ids) > frame_limit:
+                raise ValueError(f"关键帧上限为 {frame_limit} 张，请选择要替换的已选图片。")
         updated_paragraph = paragraph.model_copy(
             update={
                 "body": body.strip(),

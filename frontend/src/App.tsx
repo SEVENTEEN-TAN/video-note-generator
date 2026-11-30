@@ -320,8 +320,9 @@ export function App() {
     }
     return contexts;
   }, [frameCandidateIndex]);
-  const selectedFrameCandidateCount =
-    frameCandidateIndex?.candidates.filter((candidate) => candidate.selected && !candidate.rejected).length ?? 0;
+  const selectedFrameCandidateCount = reviewDraft
+    ? reviewDraft.paragraphs.reduce((total, paragraph) => total + paragraph.selected_frame_ids.length, 0)
+    : (frameCandidateIndex?.candidates.filter((candidate) => candidate.selected && !candidate.rejected).length ?? 0);
   const currentJobSummary = useMemo(
     () => jobHistory.find((item) => item.job_id === job?.job_id) ?? null,
     [job?.job_id, jobHistory]
@@ -583,11 +584,13 @@ export function App() {
         <FrameReviewModal
           contextByChapter={frameCandidateContextByChapter}
           groups={frameCandidateGroups}
-          isBusy={isBusy}
+          error={frameCandidateError}
+          frameLimit={previewVersion?.frame_limit ?? frameLimit}
+          isBusy={isBusy || Boolean(reviewDraftSavingId)}
           jobId={job.job_id}
           noteChunks={noteChunks}
-          onSaveParagraph={(paragraphId, body, selectedFrameIds, status) =>
-            void handleSaveReviewParagraph(paragraphId, body, selectedFrameIds, status)
+          onSaveParagraph={(paragraphId, body, selectedFrameIds, status, replaceFrameId) =>
+            void handleSaveReviewParagraph(paragraphId, body, selectedFrameIds, status, replaceFrameId)
           }
           onRegenerateNote={() => void handleRegenerateNote()}
           onRegenerateChunk={(chunkId) => void handleRegenerateNoteChunk(chunkId)}
@@ -595,7 +598,6 @@ export function App() {
           regeneratingChunkId={regeneratingChunkId}
           reviewDraft={reviewDraft}
           savingParagraphId={reviewDraftSavingId}
-          selectedCount={selectedFrameCandidateCount}
         />
       )}
     </main>

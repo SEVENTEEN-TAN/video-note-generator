@@ -12,12 +12,17 @@ def key_moments_for_chapter(
 ) -> list[KeyMoment]:
     matches: list[KeyMoment] = []
     for moment in key_moments:
-        if moment.chapter_index == chapter_index or chapter_start <= moment.time <= chapter_end:
+        if chapter_start <= moment.time <= chapter_end and moment.chapter_index in (None, chapter_index):
             matches.append(moment)
     return matches
 
 
-def render_note_markdown(draft: NoteDraft, transcript_filename: str = "subtitles.md") -> str:
+def render_note_markdown(
+    draft: NoteDraft,
+    transcript_filename: str = "subtitles.md",
+    *,
+    reviewed_chapters: dict[int, tuple[list[str], str]] | None = None,
+) -> str:
     lines: list[str] = [
         f"# {draft.title}",
         "",
@@ -45,27 +50,29 @@ def render_note_markdown(draft: NoteDraft, transcript_filename: str = "subtitles
                 "",
             ]
         )
-        for moment in key_moments_for_chapter(
-            draft.key_moments,
-            index,
-            chapter.start_time,
-            chapter.end_time,
-        ):
-            if moment.frame_path:
-                lines.extend(
-                    [
-                        f"![{moment.reason}]({moment.frame_path})",
-                        "",
-                        f"> 关键帧：`{seconds_to_hhmmss(moment.time)}`，{moment.reason}",
-                        "",
-                    ]
-                )
+        if reviewed_chapters is not None and index in reviewed_chapters:
+            frame_lines, body = reviewed_chapters[index]
+            if body:
+                lines.extend([body, ""])
+            lines.extend(frame_lines)
+            continue
         if chapter.bullets:
             for bullet in chapter.bullets:
                 lines.append(f"- {bullet}")
             lines.append("")
         if chapter.detail:
             lines.extend([chapter.detail.strip(), ""])
+        if reviewed_chapters is None:
+            for moment in key_moments_for_chapter(
+                draft.key_moments, index, chapter.start_time, chapter.end_time,
+            ):
+                if moment.frame_path:
+                    lines.extend([
+                        f"![{moment.reason}]({moment.frame_path})",
+                        "",
+                        f"> 关键帧：`{seconds_to_hhmmss(moment.time)}`，{moment.reason}",
+                        "",
+                    ])
         if chapter.quote_times:
             lines.append("参考时间：")
             for quote_time in chapter.quote_times:

@@ -1,4 +1,4 @@
-// OpenAPI-SHA256: 512498d3d23e02b67d22fccf62411596c2c6a9f7061c69d7561c59916eeebd86
+// OpenAPI-SHA256: 34b8b051367411cacfd3d491fa2c7ccb170160d54e72b04216634e29fc166039
 export interface paths {
     "/api/ai/models": {
         parameters: {
@@ -1884,6 +1884,8 @@ export interface components {
         ReviewDraftParagraphUpdate: {
             /** Body */
             body: string;
+            /** Replace Frame Id */
+            replace_frame_id?: string | null;
             /** Selected Frame Ids */
             selected_frame_ids?: string[];
             /**

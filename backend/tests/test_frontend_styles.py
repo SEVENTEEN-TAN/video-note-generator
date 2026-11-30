@@ -81,10 +81,11 @@ def test_result_panel_uses_compact_review_actions_and_collapsible_outputs() -> N
     assert "max-height:" in reference_panel_rule
     assert "overflow: hidden" in reference_panel_rule
     assert "grid-template-columns:" in review_layout_rule
-    assert "minmax(360px" in review_layout_rule
-    assert "minmax(240px" in review_layout_rule
-    assert "overflow: auto" in review_frame_column_rule
-    assert "grid-template-columns: 1fr" in review_frame_list_rule
+    assert "minmax(0, 1fr) minmax(0, 1fr)" in review_layout_rule
+    assert "grid-column: 2" in review_frame_column_rule
+    assert "display: grid" in review_frame_list_rule
+    assert "scrollIntoView" in frame_review_text
+    assert "replaceFrameId" in frame_review_text
     assert "font-size: 12px" in review_subtitle_textarea_rule
     assert "line-height: 1.55" in review_subtitle_textarea_rule
     assert "overflow: auto" in review_subtitle_textarea_rule
@@ -133,7 +134,7 @@ def test_result_panel_uses_compact_review_actions_and_collapsible_outputs() -> N
     assert "采用修正版并重新生成笔记" in correction_modal_text
     assert 'className="note-title-actions note-title-toolbar"' in result_workbench_text
     assert 'className="small-button manual-review-button"' in result_workbench_text
-    assert "手动审核" in frame_review_text
+    assert "核对笔记与配图" in frame_review_text
     assert "hasNoteArtifact" in app_text
     assert "findChunkForChapterContext" in frame_review_text
     assert "重新生成本段文字" in frame_review_text

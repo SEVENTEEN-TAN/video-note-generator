@@ -352,6 +352,12 @@ def test_finalize_endpoint_can_retry_after_zip_publication_fails(tmp_path, monke
     assert (job_dir / NOTE_REVIEW_PENDING_MARKER).exists()
     assert (job_dir / FINALIZATION_MANIFEST_PATH).exists()
 
+    edit = TestClient(app).patch(
+        f"/api/jobs/{job_id}/review-draft/paragraphs/paragraph_001",
+        json={"body": "New text while finalization is pending"},
+    )
+    assert edit.status_code == 409
+
     second = TestClient(app).post(f"/api/jobs/{job_id}/finalize")
 
     assert second.status_code == 200
@@ -539,3 +545,69 @@ def test_regenerate_note_chunk_rejects_unconfirmed_subtitles(tmp_path, monkeypat
 
     assert response.status_code == 409
     assert "must be confirmed" in response.json()["detail"]
+
+
+def test_review_can_deliver_text_only_and_rejects_invalid_frame_assignments(tmp_path) -> None:
+    seed_review_job(tmp_path)
+    (tmp_path / "metadata.json").write_text('{"frame_limit":1}', encoding="utf-8")
+    (tmp_path / "transcript.json").write_text(
+        '{"segments":[{"start":12,"end":15,"text":"Introduction"},'
+        '{"start":72,"end":75,"text":"Further reading"}]}',
+        encoding="utf-8",
+    )
+    draft = build_review_draft(tmp_path)
+    first, second = draft.paragraphs
+    with pytest.raises(ValueError):
+        update_review_draft_paragraph(
+            tmp_path, first.id, body=first.body, status="edited",
+            selected_frame_ids=second.selected_frame_ids,
+        )
+    mark_note_review_pending(tmp_path)
+    with pytest.raises(ValueError):
+        finalize_reviewed_note(tmp_path)
+
+    for paragraph in draft.paragraphs:
+        update_review_draft_paragraph(
+            tmp_path, paragraph.id, body=paragraph.body, status="approved", selected_frame_ids=[],
+        )
+    finalize_reviewed_note(tmp_path)
+    complete_review_finalization(tmp_path)
+    with ZipFile(create_zip(tmp_path)) as archive:
+        assert not any(name.startswith("frames/") for name in archive.namelist())
+        assert b"Intro detail." in archive.read("note.md")
+        assert b"Advanced detail." in archive.read("note.md")
+
+
+
+def test_review_api_replaces_other_chapter_frame_in_one_revision(tmp_path, monkeypatch) -> None:
+    job_id = "swap-frames"
+    job_dir = tmp_path / job_id
+    job_dir.mkdir()
+    seed_review_job(job_dir)
+    (job_dir / "metadata.json").write_text('{"frame_limit":1}', encoding="utf-8")
+    initial = build_review_draft(job_dir)
+    outgoing, incoming = initial.paragraphs
+    new_id = incoming.selected_frame_ids[0]
+    old_id = outgoing.selected_frame_ids[0]
+    update_review_draft_paragraph(
+        job_dir, incoming.id, body=incoming.body, status="edited", selected_frame_ids=[],
+    )
+    store = JobStore(tmp_path)
+    store.create(job_id)
+    monkeypatch.setattr(main, "OUTPUTS_ROOT", tmp_path)
+    monkeypatch.setattr(main, "store", store)
+    client = TestClient(app)
+    endpoint = f"/api/jobs/{job_id}/review-draft/paragraphs/{incoming.id}"
+    state = store.get(job_id)
+    params = {"expected_artifact_revision": state.artifact_revision, "expected_state_revision": state.state_revision}
+    payload = {"body": incoming.body, "selected_frame_ids": [new_id], "status": "edited"}
+
+    rejected = client.patch(endpoint, params=params, json={**payload, "replace_frame_id": "stale"})
+    assert rejected.status_code == 400
+    assert [p.selected_frame_ids for p in load_review_draft(job_dir).paragraphs] == [[old_id], []]
+
+    swapped = client.patch(endpoint, params=params, json={**payload, "replace_frame_id": old_id})
+    assert swapped.status_code == 200
+    assert [p["selected_frame_ids"] for p in swapped.json()["paragraphs"]] == [[], [new_id]]
+    assert [p.body for p in load_review_draft(job_dir).paragraphs] == [outgoing.body, incoming.body]
+    assert client.patch(endpoint, params=params, json=payload).status_code == 409

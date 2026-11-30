@@ -20,7 +20,7 @@ from .ffmpeg_tools import (
 from .frame_candidates import build_frame_candidate_index, write_frame_candidate_index
 from .filenames import ZIP_DIRTY_MARKER
 from .job_store import JobStore
-from .llm import LLMError, generate_chunked_note_draft_with_chunks, generate_note_draft
+from .llm import LLMError, NOTE_SYSTEM_PROMPT, generate_chunked_note_draft_with_chunks
 from .models import (
     JobInputConfig,
     JobStage,
@@ -52,6 +52,7 @@ from .transcription import (
     resolve_local_transcription_plan,
     transcribe_audio,
 )
+from .transcript_corrections import TRANSCRIPT_CORRECTED, TRANSCRIPT_CORRECTED_PENDING
 
 
 class ProcessingError(RuntimeError):
@@ -312,7 +313,13 @@ def _build_zip(job_dir: Path, zip_path: Path, dirty_marker: Path) -> Path:
                 except ValueError:
                     continue
                 if note_path.exists():
-                    archive.write(note_path, arcname=f"notes/{archive_version_id}/note.md")
+                    archived_note = f"notes/{archive_version_id}/note.md"
+                    if (job_dir / "subtitles.md").is_file():
+                        note_text = note_path.read_text(encoding="utf-8-sig")
+                        note_text = note_text.replace("](subtitles.md)", "](../../subtitles.md)")
+                        archive.writestr(archived_note, note_text.encode("utf-8-sig"))
+                    else:
+                        archive.write(note_path, arcname=archived_note)
                 if draft_path is not None and draft_path.exists():
                     archive.write(draft_path, arcname=f"notes/{archive_version_id}/draft.json")
                 if evidence_path is not None and evidence_path.exists():
@@ -794,13 +801,9 @@ def continue_job_to_notes(
             error="",
         )
         debug_log.event("generate_note_draft", "starting", segment_count=len(segments))
-        system_prompt = (
-            "You are a professional video content editor, course note writer, and knowledge management expert. "
-            "You must write only from the transcript. Do not invent facts. "
-            "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
-        )
         draft, chunk_results = generate_chunked_note_draft_with_chunks(
-            config, duration, segments, system_prompt, debug_log=debug_log
+            config, duration, segments, NOTE_SYSTEM_PROMPT, debug_log=debug_log,
+            is_cancelled=lambda: store.is_cancel_requested(job_id),
         )
         if _stop_if_cancelled(job_id, store):
             return
@@ -928,7 +931,10 @@ def regenerate_subtitles_job(
 
         # Only replace the existing reviewed output after the new transcript is ready.
         assert_current_operation_lease()
-        for stale in ("note.md", "download.zip", SUBTITLES_PENDING_MARKER, NOTE_REVIEW_PENDING_MARKER):
+        for stale in (
+            "note.md", "download.zip", SUBTITLES_PENDING_MARKER, NOTE_REVIEW_PENDING_MARKER,
+            TRANSCRIPT_CORRECTED, TRANSCRIPT_CORRECTED_PENDING,
+        ):
             stale_path = job_dir / stale
             if stale_path.exists():
                 stale_path.unlink()

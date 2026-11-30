@@ -3,7 +3,9 @@ import { AlertTriangle } from "lucide-react";
 import type { QualityReport } from "./types";
 
 export function QualityStatusControl({ report }: { report: QualityReport }) {
-  const visibleIssues = report.issues.slice(0, 4);
+  const actionableIssues = report.issues.filter((issue) => issue.type !== "missing_chapter_frame");
+  const visibleIssues = actionableIssues.slice(0, 4);
+  const hasFrames = report.chapter_reports.some((chapter) => chapter.selected_frame_count > 0);
   return (
     <div className="quality-status-control">
       <button className={`quality-status ${report.status}`} type="button">
@@ -17,7 +19,7 @@ export function QualityStatusControl({ report }: { report: QualityReport }) {
         <div className="quality-score-grid">
           <QualityScore label="覆盖" value={report.scores.coverage} />
           <QualityScore label="结构" value={report.scores.structure} />
-          <QualityScore label="配图" value={report.scores.frames} />
+          <QualityScore label="配图" value={hasFrames ? report.scores.frames : null} />
           <QualityScore label="稳定性" value={report.scores.stability} />
           <QualityScore label="证据" value={report.scores.evidence} />
         </div>
@@ -37,8 +39,8 @@ export function QualityStatusControl({ report }: { report: QualityReport }) {
                 </span>
               </div>
             ))}
-            {report.issues.length > visibleIssues.length && (
-              <span className="quality-more">还有 {report.issues.length - visibleIssues.length} 个风险项</span>
+            {actionableIssues.length > visibleIssues.length && (
+              <span className="quality-more">还有 {actionableIssues.length - visibleIssues.length} 个风险项</span>
             )}
           </div>
         ) : (
@@ -49,11 +51,11 @@ export function QualityStatusControl({ report }: { report: QualityReport }) {
   );
 }
 
-function QualityScore({ label, value }: { label: string; value: number }) {
+function QualityScore({ label, value }: { label: string; value: number | null }) {
   return (
     <div>
       <span>{label}</span>
-      <strong>{Math.round(value * 100)}%</strong>
+      <strong>{value === null ? "未选" : `${Math.round(value * 100)}%`}</strong>
     </div>
   );
 }

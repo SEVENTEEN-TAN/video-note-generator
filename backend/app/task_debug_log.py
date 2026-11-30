@@ -5,6 +5,7 @@ import re
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 
@@ -22,6 +23,7 @@ class TaskDebugLog:
         self.job_dir = job_dir
         self.path = job_dir / "debug.log"
         self.debug_dir = job_dir / "debug"
+        self._write_lock = Lock()
 
     def event(self, stage: str, message: str, **details: Any) -> None:
         self._write("INFO", stage, message, details)
@@ -51,9 +53,8 @@ class TaskDebugLog:
             "message": message,
             "details": _redact(details),
         }
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, default=str))
-            handle.write("\n")
+        with self._write_lock, self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
 
 def _redact(value: Any, key: str = "") -> Any:

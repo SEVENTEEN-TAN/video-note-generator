@@ -138,6 +138,16 @@ export function ResultWorkbench({
     onRegenerate: onRegenerateSubtitles,
     preview: subtitlePreview
   } = subtitle;
+  const downloadZip = job && job.artifacts.some((artifact) => artifact.path === "download.zip") ? (
+    <ArtifactDownloadButton
+      className="small-button strong"
+      dataDownloadZip="true"
+      filename={job.download_filename ?? `video-note-${job.job_id}.zip`}
+      label="下载 ZIP"
+      onError={onDownloadError}
+      url={`/api/jobs/${job.job_id}/download.zip`}
+    />
+  ) : null;
   const noteTitleAction = hasNoteArtifact ? (
     <div className="note-title-actions note-title-toolbar">
       {noteVersions && noteVersions.versions.length > 0 && (
@@ -164,8 +174,9 @@ export function ResultWorkbench({
       {qualityReport && <QualityStatusControl report={qualityReport} />}
       <button className="small-button manual-review-button" disabled={isBusy} onClick={onManualReview} type="button">
         <FileSearch size={15} />
-        手动审核
+        核对笔记与配图
       </button>
+      {job?.status === "succeeded" && activeWorkbench === "note" && downloadZip}
     </div>
   ) : null;
 
@@ -192,16 +203,7 @@ export function ResultWorkbench({
               url={`/api/jobs/${job.job_id}/diagnostics.zip`}
             />
           )}
-          {job?.artifacts.some((artifact) => artifact.path === "download.zip") && job && (
-            <ArtifactDownloadButton
-              className="small-button strong"
-              dataDownloadZip="true"
-              filename={job.download_filename ?? `video-note-${job.job_id}.zip`}
-              label="ZIP"
-              onError={onDownloadError}
-              url={`/api/jobs/${job.job_id}/download.zip`}
-            />
-          )}
+          {downloadZip}
         </div>
       </div>
       {job && (
@@ -257,13 +259,13 @@ export function ResultWorkbench({
           <section className="note-review-gate" aria-label="确认定稿">
             <div>
               <strong>等待人工复核</strong>
-              <span>确认覆盖、关键要点和配图后，生成最终定稿。ZIP 只是下载打包结果。</span>
+              <span>核对笔记和字幕依据后即可定稿，配图按需保留。</span>
             </div>
             <div className="review-gate-actions">
               {frameCandidateIndex && frameCandidateIndex.candidates.length > 0 && (
                 <button className="small-button" disabled={!job || isBusy} onClick={onOpenFrameReview} type="button">
                   <Image size={15} />
-                  审核配图 · {selectedFrameCandidateCount} 已选
+                  核对笔记与配图 · {selectedFrameCandidateCount} 张
                 </button>
               )}
               <button className="small-button strong" disabled={isBusy} onClick={onFinalizeJob} type="button">

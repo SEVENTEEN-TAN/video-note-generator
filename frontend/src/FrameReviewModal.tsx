@@ -12,7 +12,12 @@ import type {
   ReviewDraftParagraphStatus
 } from "./types";
 
+type SelectedFrameOption = { id: string; chapterId: string; label: string };
+type FramePreview = { candidate: FrameCandidate; select?: () => void; selectLabel: string };
+
 type FrameReviewModalProps = {
+  error: string;
+  frameLimit: number;
   contextByChapter: Map<number, FrameCandidateIndex["chapter_contexts"][number]>;
   groups: [number, FrameCandidate[]][];
   isBusy: boolean;
@@ -25,16 +30,18 @@ type FrameReviewModalProps = {
     paragraphId: string,
     body: string,
     selectedFrameIds: string[],
-    status: ReviewDraftParagraphStatus
+    status: ReviewDraftParagraphStatus,
+    replaceFrameId?: string
   ) => void;
   regeneratingChunkId: string;
   reviewDraft: ReviewDraft;
   savingParagraphId: string;
-  selectedCount: number;
 };
 
 export function FrameReviewModal({
   contextByChapter,
+  error,
+  frameLimit,
   groups,
   isBusy,
   jobId,
@@ -45,21 +52,27 @@ export function FrameReviewModal({
   onSaveParagraph,
   regeneratingChunkId,
   reviewDraft,
-  savingParagraphId,
-  selectedCount
+  savingParagraphId
 }: FrameReviewModalProps) {
   const chunks = noteChunks?.chunks ?? [];
   const candidatesByChapter = new Map(groups);
-  const draftSelectedCount = reviewDraft.paragraphs.reduce(
-    (total, paragraph) => total + paragraph.selected_frame_ids.length,
-    0
+  const selectedFrames: SelectedFrameOption[] = reviewDraft.paragraphs.flatMap((paragraph) =>
+    paragraph.selected_frame_ids.map((id) => {
+      const candidate = candidatesByChapter.get(paragraph.chapter_index)?.find((frame) => frame.id === id);
+      return {
+        id,
+        chapterId: paragraph.id,
+        label: candidate ? `${paragraph.title} · ${formatCandidateTime(candidate.time)}` : paragraph.title
+      };
+    })
   );
-  const [previewCandidate, setPreviewCandidate] = useState<FrameCandidate | null>(null);
+  const [preview, setPreview] = useState<FramePreview | null>(null);
+  const previewCandidate = preview?.candidate;
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <section
-        aria-label="手动审核"
+        aria-label="核对笔记与配图"
         aria-modal="true"
         className="frame-review-modal"
         onMouseDown={(event) => event.stopPropagation()}
@@ -67,21 +80,38 @@ export function FrameReviewModal({
       >
         <div className="modal-header">
           <div>
-            <p className="eyebrow">Manual Review</p>
-            <h2>手动审核</h2>
+            <h2>核对笔记与配图</h2>
           </div>
           <div className="frame-review-header-actions">
-            <span className="mini-badge ok">{draftSelectedCount || selectedCount} 已选</span>
+            <span className="mini-badge ok">{selectedFrames.length} / {frameLimit} 张</span>
             <button className="icon-button" onClick={onClose} title="关闭配图审核" type="button">
               <X size={18} />
             </button>
           </div>
         </div>
 
+        <div className="review-navigation">
+          <label>
+            跳到章节
+            <select
+              defaultValue=""
+              onChange={(event) => {
+                const section = document.getElementById(`review-${event.currentTarget.value}`);
+                section?.scrollIntoView({ block: "start" });
+                event.currentTarget.value = "";
+              }}
+            >
+              <option value="" disabled>选择章节</option>
+              {reviewDraft.paragraphs.map((paragraph) => (
+                <option key={paragraph.id} value={paragraph.id}>
+                  {paragraph.chapter_index + 1}. {paragraph.title} · {paragraph.selected_frame_ids.length ? "有图" : "未选图"}
+                </option>
+              ))}
+            </select>
+          </label>
+          {error && <p className="inline-error" role="alert">{error}</p>}
+        </div>
         <div className="modal-body frame-review-body">
-          <p className="frame-review-summary">
-            按段落核对最终文案、字幕依据和配图。这里保存的人工审核稿会作为确认定稿的来源。
-          </p>
           <div className="frame-candidate-groups">
             {reviewDraft.paragraphs.map((paragraph) => {
               const candidates = candidatesByChapter.get(paragraph.chapter_index) ?? [];
@@ -94,12 +124,14 @@ export function FrameReviewModal({
               return (
                 <ReviewParagraphEditor
                   candidates={candidates}
+                  frameLimit={frameLimit}
+                  selectedFrames={selectedFrames}
                   isBusy={isBusy}
                   isRegenerating={isRegeneratingThisChunk}
                   isSaving={savingParagraphId === paragraph.id}
                   jobId={jobId}
                   key={paragraph.id}
-                  onPreviewCandidate={setPreviewCandidate}
+                  onPreviewCandidate={setPreview}
                   onRegenerate={() => {
                     chunk ? onRegenerateChunk(chunk.id) : onRegenerateNote();
                   }}
@@ -117,7 +149,7 @@ export function FrameReviewModal({
           </button>
         </div>
       </section>
-      {previewCandidate && (
+      {preview && previewCandidate && (
         <div className="frame-image-preview-backdrop" onMouseDown={(event) => event.stopPropagation()}>
           <section aria-label="候选配图预览" className="frame-image-preview" role="dialog">
             <div className="frame-image-preview-head">
@@ -125,9 +157,24 @@ export function FrameReviewModal({
                 <strong>{formatCandidateTime(previewCandidate.time)}</strong>
                 <span>{previewCandidate.reason}</span>
               </div>
-              <button className="icon-button" onClick={() => setPreviewCandidate(null)} title="关闭预览" type="button">
-                <X size={18} />
-              </button>
+              <div className="frame-candidate-group-actions">
+                {preview.select && (
+                  <button
+                    className="small-button strong"
+                    disabled={isBusy}
+                    onClick={() => {
+                      preview.select?.();
+                      setPreview(null);
+                    }}
+                    type="button"
+                  >
+                    {preview.selectLabel}
+                  </button>
+                )}
+                <button className="icon-button" onClick={() => setPreview(null)} title="关闭预览" type="button">
+                  <X size={18} />
+                </button>
+              </div>
             </div>
             <div className="frame-image-preview-body">
               <img alt={previewCandidate.reason} src={`/api/jobs/${jobId}/assets/${previewCandidate.path}`} />
@@ -151,6 +198,8 @@ export function FrameReviewModal({
 
 function ReviewParagraphEditor({
   candidates,
+  frameLimit,
+  selectedFrames,
   isBusy,
   isRegenerating,
   isSaving,
@@ -161,32 +210,42 @@ function ReviewParagraphEditor({
   paragraph
 }: {
   candidates: FrameCandidate[];
+  frameLimit: number;
+  selectedFrames: SelectedFrameOption[];
   isBusy: boolean;
   isRegenerating: boolean;
   isSaving: boolean;
   jobId: string;
-  onPreviewCandidate: (candidate: FrameCandidate) => void;
+  onPreviewCandidate: (preview: FramePreview) => void;
   onRegenerate: () => void;
   onSave: (
     paragraphId: string,
     body: string,
     selectedFrameIds: string[],
-    status: ReviewDraftParagraphStatus
+    status: ReviewDraftParagraphStatus,
+    replaceFrameId?: string
   ) => void;
   paragraph: ReviewDraftParagraph;
 }) {
   const [body, setBody] = useState(paragraph.body);
   const [selectedFrameIds, setSelectedFrameIds] = useState(paragraph.selected_frame_ids);
+  const [replaceFrameId, setReplaceFrameId] = useState("");
+  const savedSelection = paragraph.selected_frame_ids.join("|");
 
+  useEffect(() => setBody(paragraph.body), [paragraph.body, paragraph.id]);
   useEffect(() => {
-    setBody(paragraph.body);
-    setSelectedFrameIds(paragraph.selected_frame_ids);
-  }, [paragraph.body, paragraph.id, paragraph.selected_frame_ids]);
+    setSelectedFrameIds(savedSelection ? savedSelection.split("|") : []);
+    setReplaceFrameId("");
+  }, [paragraph.id, savedSelection]);
 
   const selectedSet = new Set(selectedFrameIds);
   const hasChanges =
     body.trim() !== paragraph.body.trim() ||
-    selectedFrameIds.join("|") !== paragraph.selected_frame_ids.join("|");
+    selectedFrameIds.join("|") !== savedSelection;
+  const otherSelectedFrames = selectedFrames.filter((frame) => frame.chapterId !== paragraph.id);
+  const overflow = Math.max(0, otherSelectedFrames.length + selectedFrameIds.length - frameLimit);
+  const needsReplacement = overflow > 0 && selectedFrameIds.length > paragraph.selected_frame_ids.length;
+  const canReplace = overflow === 1 && otherSelectedFrames.some((frame) => frame.id === replaceFrameId);
 
   function toggleFrame(candidateId: string) {
     setSelectedFrameIds((current) =>
@@ -195,7 +254,7 @@ function ReviewParagraphEditor({
   }
 
   return (
-    <section className="frame-candidate-group review-paragraph-group">
+    <section className="frame-candidate-group review-paragraph-group" id={`review-${paragraph.id}`} tabIndex={-1}>
       <div className="frame-candidate-group-head">
         <div className="frame-candidate-title-line">
           <strong>{paragraph.title || `第 ${paragraph.chapter_index + 1} 段`}</strong>
@@ -211,14 +270,17 @@ function ReviewParagraphEditor({
           </button>
           <button
             className="small-button strong"
-            disabled={isBusy || isSaving || (!hasChanges && paragraph.status === "approved")}
-            onClick={() => onSave(paragraph.id, body, selectedFrameIds, hasChanges ? "edited" : "approved")}
+            disabled={isBusy || isSaving || (needsReplacement && !canReplace) || (!hasChanges && paragraph.status === "approved")}
+            onClick={() => onSave(
+              paragraph.id, body, selectedFrameIds, hasChanges ? "edited" : "approved",
+              needsReplacement ? replaceFrameId : undefined
+            )}
             type="button"
           >
             {isSaving ? <Loader2 className="spin" size={14} /> : <CheckCircle2 size={14} />}
             保存本段
           </button>
-          <span>{candidates.length} 个候选</span>
+          {hasChanges && <span>有未保存修改</span>}
         </div>
       </div>
 
@@ -227,8 +289,8 @@ function ReviewParagraphEditor({
           <strong>文案编辑</strong>
           <textarea value={body} onChange={(event) => setBody(event.target.value)} />
         </label>
-        <div className="frame-candidate-reference-panel review-subtitle-evidence">
-          <strong>字幕依据</strong>
+        <details className="frame-candidate-reference-panel review-subtitle-evidence">
+          <summary>字幕依据</summary>
           {!paragraph.evidence_reference_valid && (
             <p className="inline-error">该段字幕证据引用已失效，请重新生成笔记或复核稿。</p>
           )}
@@ -248,16 +310,30 @@ function ReviewParagraphEditor({
             readOnly
             value={formatReviewSubtitleEvidence(paragraph.subtitle_segments)}
           />
-        </div>
+        </details>
 
         <div className="review-frame-column">
-          <strong>配图</strong>
+          <strong>配图 · {candidates.length} 张候选</strong>
+          {needsReplacement && (
+            overflow === 1 && otherSelectedFrames.length > 0 ? (
+              <label className="review-replacement">
+                已达上限，替换哪张图？
+                <select disabled={isBusy} value={replaceFrameId} onChange={(event) => setReplaceFrameId(event.target.value)}>
+                  <option value="">选择已选图片</option>
+                  {otherSelectedFrames.map((frame) => <option key={frame.id} value={frame.id}>{frame.label}</option>)}
+                </select>
+              </label>
+            ) : <p className="field-hint">请减少选图后再保存。</p>
+          )}
           {candidates.length === 0 ? (
             <p className="frame-candidate-empty">本段暂无候选配图。</p>
           ) : (
             <div className="frame-candidate-strip review-frame-list">
               {candidates.map((candidate) => {
                 const isSelected = selectedSet.has(candidate.id);
+                const canSetAsChapterFrame = !isSelected && selectedFrameIds.length <= 1;
+                const selectLabel = selectedFrameIds.length ? "替换本章配图" : "选为本章配图";
+                const select = () => setSelectedFrameIds([candidate.id]);
                 return (
                   <article
                     className={`frame-candidate-card ${isSelected ? "selected" : ""} ${candidate.rejected ? "rejected" : ""}`}
@@ -266,17 +342,20 @@ function ReviewParagraphEditor({
                     <div className="frame-image-wrap">
                       <label className="frame-candidate-check">
                         <input
+                          aria-label={`选用 ${formatCandidateTime(candidate.time)} ${candidate.reason}`}
                           checked={isSelected}
                           disabled={isBusy || isSaving}
                           onChange={() => toggleFrame(candidate.id)}
                           type="checkbox"
                         />
                       </label>
-                      <img alt={candidate.reason} src={`/api/jobs/${jobId}/assets/${candidate.path}`} />
+                      <img alt={candidate.reason} loading="lazy" src={`/api/jobs/${jobId}/assets/${candidate.path}`} />
                       <button
                         aria-label={`放大预览 ${formatCandidateTime(candidate.time)}`}
                         className="frame-candidate-zoom"
-                        onClick={() => onPreviewCandidate(candidate)}
+                        onClick={() => onPreviewCandidate({
+                          candidate, select: canSetAsChapterFrame ? select : undefined, selectLabel
+                        })}
                         title="放大预览"
                         type="button"
                       >
@@ -284,6 +363,12 @@ function ReviewParagraphEditor({
                       </button>
                     </div>
                     <div className="frame-candidate-body">
+                      <div className="review-frame-caption">{candidate.reason}</div>
+                      {canSetAsChapterFrame && (
+                        <button className="small-button" disabled={isBusy || isSaving} onClick={select} type="button">
+                          {selectLabel}
+                        </button>
+                      )}
                       <div className="frame-candidate-meta">
                         <span>{formatCandidateTime(candidate.time)}</span>
                         <span className="mini-badge">{formatCandidateSource(candidate.source)}</span>
@@ -354,12 +439,14 @@ function formatCandidateTime(value: number) {
 }
 
 function formatCandidateSource(source: FrameCandidate["source"]) {
-  return source === "note_key_moment" ? "笔记关键点" : "兜底推荐";
+  return source === "note_key_moment" ? "字幕定位" : "章节抽样";
 }
 
 function formatCandidateRisk(flag: string) {
   const labels: Record<string, string> = {
     duplicate_frame: "重复风险",
+    outside_chapter: "超出章节时间",
+    anchor_mismatch: "偏离字幕定位",
     black_frame: "黑屏风险",
     white_frame: "白屏风险",
     underexposed: "画面偏暗",

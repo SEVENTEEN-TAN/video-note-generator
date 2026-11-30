@@ -22,5 +22,6 @@ def test_render_note_markdown_inserts_frame_paths() -> None:
     markdown = render_note_markdown(draft)
     assert "# Test Note" in markdown
     assert "![Opening shot](frames/frame_001.jpg)" in markdown
+    assert markdown.index("Detail") < markdown.index("![Opening shot]")
     assert "- 原始字幕：[subtitles.md](subtitles.md)" in markdown
 

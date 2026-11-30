@@ -10,6 +10,7 @@ from ..frame_candidates import (
     build_frame_candidate_index,
     load_frame_candidate_index,
     reject_frame_candidate,
+    review_frame_limit,
     select_frame_candidate,
     write_frame_candidate_index,
 )
@@ -28,7 +29,12 @@ from ..models import (
 from ..note_versions import find_source_video, load_note_version_index
 from ..processor import mark_zip_dirty
 from ..review_drafts import get_or_build_review_draft, load_review_draft, update_review_draft_paragraph
-from ..review_finalization import complete_review_finalization, finalize_reviewed_note, is_note_review_pending
+from ..review_finalization import (
+    complete_review_finalization,
+    finalize_reviewed_note,
+    is_note_review_pending,
+    is_review_finalization_in_progress,
+)
 from ..review_quality import (
     build_quality_report,
     invalidate_quality_report,
@@ -56,6 +62,12 @@ def create_review_router(
         store = get_store()
         store.outputs_root = get_outputs_root()
         return store
+
+    def writable_review_dir(job_id: str) -> Path:
+        job_dir = _resolve_job_dir_or_http(get_outputs_root(), job_id)
+        if is_review_finalization_in_progress(job_dir):
+            raise HTTPException(status_code=409, detail="定稿尚未完成，请先重试定稿。")
+        return job_dir
 
     @router.get("/api/jobs/{job_id}/quality-report", response_model=QualityReport)
     def get_quality_report(job_id: str) -> QualityReport:
@@ -93,13 +105,12 @@ def create_review_router(
                 expected_state_revision=expected_state_revision,
                 expected_artifact_revision=expected_artifact_revision,
             )
-            job_dir = _resolve_job_dir_or_http(get_outputs_root(), job_id)
+            job_dir = writable_review_dir(job_id)
             try:
-                metadata = read_job_metadata(job_dir)
                 index = select_frame_candidate(
                     job_dir,
                     candidate_id,
-                    frame_limit=int(metadata.get("frame_limit") or 6),
+                    frame_limit=review_frame_limit(job_dir),
                 )
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -125,7 +136,7 @@ def create_review_router(
                 expected_state_revision=expected_state_revision,
                 expected_artifact_revision=expected_artifact_revision,
             )
-            job_dir = _resolve_job_dir_or_http(get_outputs_root(), job_id)
+            job_dir = writable_review_dir(job_id)
             try:
                 index = reject_frame_candidate(job_dir, candidate_id)
             except FileNotFoundError as exc:
@@ -199,7 +210,7 @@ def create_review_router(
                 expected_state_revision=expected_state_revision,
                 expected_artifact_revision=expected_artifact_revision,
             )
-            job_dir = _resolve_job_dir_or_http(get_outputs_root(), job_id)
+            job_dir = writable_review_dir(job_id)
             try:
                 draft = update_review_draft_paragraph(
                     job_dir,
@@ -207,6 +218,7 @@ def create_review_router(
                     body=update.body,
                     selected_frame_ids=update.selected_frame_ids,
                     status=update.status,
+                    replace_frame_id=update.replace_frame_id,
                     version_id=version_id,
                 )
             except FileNotFoundError as exc:

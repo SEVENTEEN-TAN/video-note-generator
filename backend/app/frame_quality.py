@@ -60,13 +60,13 @@ def analyze_grayscale_pixels(pixels: bytes, width: int, height: int) -> FrameVis
     sharpness = _laplacian_energy(pixels, width, height)
 
     flags: list[str] = []
-    if brightness <= 0.07 or dark_ratio >= 0.90:
+    if contrast < 0.055 and (brightness <= 0.07 or dark_ratio >= 0.90):
         flags.append("black_frame")
-    elif brightness < 0.18 or dark_ratio >= 0.65:
+    elif contrast < 0.10 and (brightness < 0.18 or dark_ratio >= 0.65):
         flags.append("underexposed")
-    if brightness >= 0.95 or bright_ratio >= 0.90:
+    if contrast < 0.055 and (brightness >= 0.95 or bright_ratio >= 0.90):
         flags.append("white_frame")
-    elif brightness > 0.88 or bright_ratio >= 0.65:
+    elif contrast < 0.10 and (brightness > 0.88 or bright_ratio >= 0.65):
         flags.append("overexposed")
     if contrast < 0.055:
         flags.append("low_contrast")

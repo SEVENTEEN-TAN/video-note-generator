@@ -632,3 +632,57 @@ def test_frame_candidate_select_and_reject_endpoints_persist_choice(tmp_path, mo
     candidate = next(candidate for candidate in rejected.json()["candidates"] if candidate["id"] == candidate_id)
     assert candidate["selected"] is False
     assert candidate["rejected"] is True
+
+
+def test_default_frame_selection_respects_budget_and_only_uses_suitable_distinct_frames() -> None:
+    from backend.app.frame_candidates import _select_default_candidates
+
+    def candidate(frame_id, chapter, hash_value, score, flags=()):
+        return FrameCandidate(
+            id=frame_id, chapter_index=chapter, time=chapter * 10, path=f"{frame_id}.jpg",
+            reason="Review frame", source="note_key_moment", hash=hash_value,
+            quality_score=score, risk_flags=list(flags), similarity=0.0,
+        )
+
+    candidates = [
+        candidate("slide-one", 0, "1111111111111111", 0.9),
+        candidate("same-slide", 1, "1111111111111111", 0.85),
+        candidate("transition", 2, "2222222222222222", 0.95, ("transition_frame",)),
+        candidate("slide-two", 2, "3333333333333333", 0.8),
+        candidate("slide-three", 3, "aaaaaaaaaaaaaaaa", 0.7),
+        candidate("similar-editor-much-later", 8, "1111111111111111", 0.6),
+    ]
+
+    assert [frame.id for frame in _select_default_candidates(candidates, 2) if frame.selected] == [
+        "slide-one", "slide-two",
+    ]
+    assert [frame.id for frame in _select_default_candidates(candidates, 6) if frame.selected] == [
+        "slide-one", "slide-two", "slide-three", "similar-editor-much-later",
+    ]
+
+
+def test_structured_course_selects_only_candidates_close_to_visual_cues(tmp_path, monkeypatch) -> None:
+    video_path = write_candidate_job(tmp_path)
+    course = NoteDraft(
+        title="Course",
+        chapters=[
+            Chapter(title="Intro", start_time=0, end_time=60),
+            Chapter(title="Demonstration", start_time=60, end_time=120),
+        ],
+        visual_anchors=[KeyMoment(time=80, reason="Demonstration result", chapter_index=1)],
+    )
+    monkeypatch.setattr("backend.app.frame_candidates.load_note_version_draft", lambda _path: course)
+
+    def fake_extract(_video_path, output_path, timestamp, _duration):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(str(timestamp).encode())
+        return 61 if timestamp == 80 else timestamp
+
+    monkeypatch.setattr("backend.app.frame_candidates.extract_frame", fake_extract)
+    index = build_frame_candidate_index(tmp_path, video_path, duration=120)
+
+    assert len(index.candidates) == 3
+    matched = next(frame for frame in index.candidates if frame.source == "note_key_moment")
+    assert matched.chapter_index == 1
+    assert "anchor_mismatch" in matched.risk_flags
+    assert not any(frame.selected for frame in index.candidates)

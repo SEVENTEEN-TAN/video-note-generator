@@ -42,3 +42,12 @@ def test_invalid_pixel_dimensions_are_rejected() -> None:
         assert "dimensions" in str(exc)
     else:
         raise AssertionError("Expected invalid grayscale dimensions to fail.")
+
+
+def test_white_slide_with_visible_content_is_not_a_blank_frame() -> None:
+    pixels = bytes(0 if pixel % 23 == 0 else 255 for pixel in range(96 * 54))
+    quality = analyze_grayscale_pixels(pixels, width=96, height=54)
+
+    assert quality.bright_ratio is not None and quality.bright_ratio > 0.90
+    assert "white_frame" not in quality.risk_flags
+    assert "overexposed" not in quality.risk_flags

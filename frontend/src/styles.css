@@ -870,6 +870,7 @@ textarea:focus {
 }
 
 .frame-review-modal {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   max-width: min(1540px, calc(100vw - 44px));
   width: min(1540px, calc(100vw - 44px));
 }
@@ -1921,8 +1922,7 @@ textarea:focus {
   align-items: stretch;
   display: grid;
   gap: 12px;
-  grid-template-columns: minmax(360px, 1.35fr) minmax(320px, 1fr) minmax(240px, 300px);
-  min-height: 430px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
 
 .review-paragraph-layout .frame-candidate-reference-panel {
@@ -1938,7 +1938,7 @@ textarea:focus {
   font-size: 12px;
   height: 100%;
   line-height: 1.55;
-  min-height: 370px;
+  min-height: 210px;
   outline: none;
   overflow: auto;
   padding: 8px;
@@ -1960,7 +1960,7 @@ textarea:focus {
   font-size: 12px;
   height: 100%;
   line-height: 1.55;
-  min-height: 370px;
+  min-height: 160px;
   outline: none;
   overflow: auto;
   padding: 8px;
@@ -1976,10 +1976,10 @@ textarea:focus {
   border-radius: 7px;
   display: grid;
   gap: 8px;
-  grid-template-rows: auto minmax(0, 1fr);
-  max-height: 430px;
+  grid-column: 2;
+  grid-row: 1;
+  align-content: start;
   min-width: 0;
-  overflow: auto;
   padding: 8px;
   scrollbar-gutter: stable;
 }
@@ -2003,7 +2003,46 @@ textarea:focus {
 }
 
 .frame-candidate-strip.review-frame-list {
-  grid-template-columns: 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr));
+}
+
+.review-navigation {
+  display: grid;
+  gap: 6px;
+  padding: 0 16px 10px;
+}
+
+.review-navigation label,
+.review-replacement {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.review-navigation select,
+.review-replacement select {
+  color: #2f3a32;
+  background: #fffdf9;
+  border: 1px solid #eadfce;
+  border-radius: 6px;
+  padding: 6px;
+  width: 100%;
+}
+
+.review-subtitle-evidence {
+  grid-column: 1 / -1;
+}
+
+.review-subtitle-evidence summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.review-frame-caption {
+  overflow-wrap: anywhere;
+  margin-bottom: 4px;
+  font-size: 12px;
 }
 
 .frame-candidate-empty {
@@ -2532,7 +2571,8 @@ textarea:focus {
   }
 
   .review-frame-column {
-    max-height: none;
+    grid-column: 1;
+    grid-row: auto;
   }
 
   .frame-image-preview-reference {

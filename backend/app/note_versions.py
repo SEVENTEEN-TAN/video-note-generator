@@ -354,14 +354,20 @@ def create_note_version_from_draft(
 
     try:
         version_draft = draft.model_copy(deep=True)
-        selected_moments = select_key_frame_moments(version_draft, duration, config.frame_limit)
+        version_draft.visual_anchors = [
+            moment.model_copy(update={"frame_path": None}) for moment in draft.key_moments
+        ]
+        selected_moments = (
+            select_key_frame_moments(version_draft, duration, config.frame_limit)
+            if version_draft.visual_anchors else []
+        )
         reusable_frames = _existing_version_frames(job_dir)
         for index, moment in enumerate(selected_moments, start=1):
             if is_cancelled and is_cancelled():
                 raise RuntimeError("Note frame extraction was cancelled.")
             frame_rel = f"frames/frame_{index:03d}.jpg"
             destination = temporary_dir / frame_rel
-            reusable = reusable_frames.get(round(moment.time))
+            reusable = reusable_frames.get(round(moment.time, 3))
             if reusable is not None and reusable.exists():
                 _materialize_version_frame(reusable, destination)
                 actual_time = moment.time
@@ -442,13 +448,19 @@ def load_note_version_draft(job_dir: Path, version_id: str | None = None) -> Not
         return None
 
 
-def _existing_version_frames(job_dir: Path) -> dict[int, Path]:
+def _existing_version_frames(job_dir: Path) -> dict[float, Path]:
     root = job_dir.resolve()
-    reusable: dict[int, Path] = {}
+    reusable: dict[float, Path] = {}
     versions_root = root / NOTE_VERSIONS_DIR
     if not versions_root.exists():
         return reusable
     for note_path in versions_root.glob("*/note.md"):
+        version_draft = load_note_version_draft(job_dir, note_path.parent.name)
+        precise_times = {
+            (moment.frame_path, int(moment.time)): moment.time
+            for moment in (version_draft.key_moments if version_draft is not None else [])
+            if moment.frame_path
+        }
         try:
             note_text = note_path.read_text(encoding="utf-8-sig")
         except OSError:
@@ -461,7 +473,9 @@ def _existing_version_frames(job_dir: Path) -> dict[int, Path]:
             except ValueError:
                 continue
             if frame_path.is_file() and frame_path.stat().st_size > 0:
-                reusable[round(_hhmmss_to_seconds(raw_time))] = frame_path
+                display_time = _hhmmss_to_seconds(raw_time)
+                timestamp = precise_times.get((raw_path, display_time), display_time)
+                reusable[round(timestamp, 3)] = frame_path
     return reusable
 
 

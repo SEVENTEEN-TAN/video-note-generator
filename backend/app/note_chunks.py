@@ -7,14 +7,13 @@ from pydantic import BaseModel, Field
 
 from .atomic_io import atomic_write_json
 from .llm import (
-    LLMError,
     NoteChunkResult,
     anchor_note_draft_to_segments,
+    build_adjacent_transcript_context,
     build_chunk_prompt,
     call_note_model,
     generate_note_draft,
     reduce_note_drafts,
-    render_transcript_lines,
     _build_prior_context,
 )
 from .models import NoteDraft, NoteGenerationConfig, TranscriptSegment
@@ -135,7 +134,7 @@ def regenerate_chunk_and_reduce(
         raise ValueError("Note chunk boundaries do not match the transcript.")
     chunk_lists = [segments[item.segment_start:item.segment_end + 1] for item in index.chunks]
     target_chunk = chunk_lists[meta.index - 1]
-    adjacent_context = _build_adjacent_transcript_context(chunk_lists, meta.index - 1)
+    adjacent_context = build_adjacent_transcript_context(chunk_lists, meta.index - 1)
 
     # Build prior context from earlier chunks
     prior_drafts: list[NoteDraft] = []
@@ -161,53 +160,31 @@ def regenerate_chunk_and_reduce(
         prior_context=prior_context,
         adjacent_context=adjacent_context,
     )
-    try:
-        new_draft = call_note_model(
-            config,
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": chunk_prompt},
-            ],
-        )
-        new_status = "succeeded"
-    except LLMError:
-        new_draft = NoteDraft(
-            title=f"Transcript chunk {meta.index} of {meta.total}",
-            summary=f"Chunk {meta.index}/{meta.total} was skipped because the note model rejected it.",
-            chapters=[],
-            key_moments=[],
-            recommended_frame_count=1,
-            key_takeaways=[],
-            action_items=[],
-        )
-        new_status = "skipped"
+    new_draft = call_note_model(
+        config,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": chunk_prompt},
+        ],
+        max_tokens=config.note_max_output_tokens,
+    )
+    new_draft = anchor_note_draft_to_segments(new_draft, target_chunk, duration)
+    all_drafts = [
+        new_draft if item.id == chunk_id else load_chunk_draft(job_dir, item.id)
+        for item in index.chunks
+    ]
+    if any(draft is None for draft in all_drafts):
+        raise ValueError("A saved note chunk is missing. Regenerate the full note first.")
+    drafts = [draft for draft in all_drafts if draft is not None]
+    reduced = drafts[0] if len(drafts) == 1 else reduce_note_drafts(config, duration, drafts, system_prompt)
 
     # Save the new draft
     draft_path = chunks_dir(job_dir) / f"{chunk_id}.json"
     atomic_write_json(draft_path, new_draft.model_dump(mode="json"))
 
     # Update index
-    meta.status = new_status
+    meta.status = "succeeded"
     meta.title = (new_draft.title or "").strip()
     atomic_write_json(chunk_index_path(job_dir), index.model_dump(mode="json"))
 
-    # Reload all drafts and re-reduce
-    all_drafts = load_all_chunk_drafts(job_dir, index)
-    reduced = reduce_note_drafts(config, duration, all_drafts, system_prompt)
     return anchor_note_draft_to_segments(reduced, segments, duration)
-
-
-def _build_adjacent_transcript_context(chunk_lists: list[list[TranscriptSegment]], target_index: int) -> str:
-    parts: list[str] = []
-    if target_index > 0:
-        parts.append(_transcript_context_excerpt("Previous chunk", chunk_lists[target_index - 1]))
-    if target_index + 1 < len(chunk_lists):
-        parts.append(_transcript_context_excerpt("Next chunk", chunk_lists[target_index + 1]))
-    return "\n\n".join(part for part in parts if part)
-
-
-def _transcript_context_excerpt(label: str, segments: list[TranscriptSegment]) -> str:
-    lines = render_transcript_lines(segments)
-    if len(lines) > 8:
-        lines = [*lines[:4], "...", *lines[-4:]]
-    return f"{label}:\n" + "\n".join(lines)

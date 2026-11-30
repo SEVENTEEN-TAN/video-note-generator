@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -172,6 +173,7 @@ def create_transcript_correction(
     corrections = correct_transcript_segments(config, original_segments, instructions)
     corrected_segments = normalize_corrections(original_segments, corrections)
     payload = transcript_payload_from_segments(corrected_segments)
+    payload["source_sha256"] = _source_fingerprint(original_segments)
     preview = build_correction_preview(original_segments, corrected_segments)
     atomic_write_json(job_dir / TRANSCRIPT_CORRECTED_PENDING, payload)
     return preview
@@ -186,11 +188,25 @@ def apply_pending_transcript_correction(job_dir: Path) -> TranscriptCorrectionPr
     except (OSError, json.JSONDecodeError) as exc:
         raise TranscriptCorrectionError(f"Pending transcript correction cannot be read: {exc}") from exc
     original_segments = load_original_segments(job_dir)
+    source_sha256 = pending_payload.get("source_sha256") if isinstance(pending_payload, dict) else None
+    if source_sha256 and source_sha256 != _source_fingerprint(original_segments):
+        raise TranscriptCorrectionError("The transcript changed. Generate a new correction preview.")
     corrected_segments = transcript_segments_from_payload(pending_payload)
     preview = build_correction_preview(original_segments, corrected_segments)
+    if any(
+        (original.start, original.end) != (corrected.start, corrected.end)
+        for original, corrected in zip(original_segments, corrected_segments)
+    ):
+        raise TranscriptCorrectionError("The transcript timestamps changed. Generate a new correction preview.")
     atomic_write_json(job_dir / TRANSCRIPT_CORRECTED, transcript_payload_from_segments(corrected_segments))
     write_subtitle_files(corrected_segments, job_dir)
     return preview
+
+
+def _source_fingerprint(segments: list[TranscriptSegment]) -> str:
+    payload = transcript_payload_from_segments(segments)
+    canonical = json.dumps(payload["segments"], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def normalize_corrections(

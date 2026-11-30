@@ -65,6 +65,21 @@ def test_create_transcript_correction_writes_pending_file(tmp_path, monkeypatch)
     assert (tmp_path / TRANSCRIPT_CORRECTED_PENDING).exists()
 
 
+def test_correction_preview_cannot_replace_new_text_with_same_timestamps(tmp_path, monkeypatch) -> None:
+    write_transcript(tmp_path, "Old transcription")
+    monkeypatch.setattr(
+        "backend.app.transcript_corrections.correct_transcript_segments",
+        lambda *_args: [{"index": 0, "text": "Edited original transcription"}],
+    )
+    create_transcript_correction(tmp_path, make_config())
+    write_transcript(tmp_path, "New transcription")
+
+    with pytest.raises(TranscriptCorrectionError, match="transcript changed"):
+        apply_pending_transcript_correction(tmp_path)
+
+    assert not (tmp_path / TRANSCRIPT_CORRECTED).exists()
+
+
 def test_correct_transcript_segments_accepts_provider_wrapped_segments(monkeypatch) -> None:
     def fake_call_json_model(_config, _messages, max_tokens=3000):
         return {"data": {"segments": [{"index": 0, "text": "Dify workflow"}]}}
@@ -231,6 +246,15 @@ def test_transcript_correction_apply_endpoint_applies_pending_and_queues_regener
     monkeypatch.setattr(main, "OUTPUTS_ROOT", tmp_path)
     monkeypatch.setattr(main, "store", JobStore(tmp_path))
     monkeypatch.setattr(main, "regenerate_note_job", lambda **_kwargs: None)
+
+    invalid = TestClient(app).post(
+        f"/api/jobs/{job_id}/transcript-corrections/apply",
+        json={"note_language": "zh", "note_api_key": ""},
+    )
+    assert invalid.status_code == 400
+    assert not (job_dir / TRANSCRIPT_CORRECTED).exists()
+    assert (job_dir / "subtitles.pending").exists()
+    assert (job_dir / "note_chunks" / "index.json").exists()
 
     response = TestClient(app, raise_server_exceptions=False).post(
         f"/api/jobs/{job_id}/transcript-corrections/apply",

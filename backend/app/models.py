@@ -445,6 +445,7 @@ class ReviewAssets(BaseModel):
 
 class ReviewDraftParagraphUpdate(BaseModel):
     body: str
+    replace_frame_id: str | None = None
     selected_frame_ids: list[str] = Field(default_factory=list)
     status: Literal["needs_review", "edited", "approved"] = "edited"
 
@@ -577,6 +578,7 @@ class NoteDraft(BaseModel):
     summary: str = ""
     chapters: list[Chapter] = Field(default_factory=list)
     key_moments: list[KeyMoment] = Field(default_factory=list)
+    visual_anchors: list[KeyMoment] | None = None
     recommended_frame_count: int | None = Field(default=None, ge=1, le=24)
     key_takeaways: list[str] = Field(default_factory=list)
     action_items: list[str] = Field(default_factory=list)

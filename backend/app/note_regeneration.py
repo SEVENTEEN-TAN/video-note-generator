@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .job_store import JobStore
+from .llm import NOTE_SYSTEM_PROMPT
 from .models import JobStage, JobStatus, NoteGenerationConfig
 from .note_chunks import regenerate_chunk_and_reduce
 from .note_versions import create_note_version_from_draft, find_source_video
@@ -11,6 +12,7 @@ from .operation_leases import assert_current_operation_lease
 from .processor import prepare_note_review_artifacts, write_job_metadata
 from .subtitles import transcript_segments_from_payload
 from .task_debug_log import TaskDebugLog
+from .transcript_corrections import load_preferred_transcript_payload
 
 
 def _regenerate_chunk_job(
@@ -37,15 +39,10 @@ def _regenerate_chunk_job(
         )
         metadata = json.loads((job_dir / "metadata.json").read_text(encoding="utf-8"))
         duration = metadata.get("duration_seconds")
-        transcript_payload = json.loads((job_dir / "transcript.json").read_text(encoding="utf-8"))
+        transcript_payload = load_preferred_transcript_payload(job_dir)
         segments = transcript_segments_from_payload(transcript_payload)
-        system_prompt = (
-            "You are a professional video content editor, course note writer, and knowledge management expert. "
-            "You must write only from the transcript. Do not invent facts. "
-            "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
-        )
         debug_log.event("regenerate_note_chunk", "starting", chunk_id=chunk_id)
-        draft = regenerate_chunk_and_reduce(job_dir, config, duration, segments, chunk_id, system_prompt)
+        draft = regenerate_chunk_and_reduce(job_dir, config, duration, segments, chunk_id, NOTE_SYSTEM_PROMPT)
         debug_log.event("regenerate_note_chunk", "draft_succeeded", chunk_id=chunk_id)
         if store.is_cancel_requested(job_id):
             store.mark_cancelled(job_id)

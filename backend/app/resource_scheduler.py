@@ -10,10 +10,14 @@ class ProcessingResource(str, Enum):
     ffmpeg = "ffmpeg"
     cpu_asr = "cpu_asr"
     gpu_asr = "gpu_asr"
+    note_map = "note_map"
 
 
 class ResourceWaitCancelled(RuntimeError):
     pass
+
+
+NOTE_CHUNK_WORKERS = 3
 
 
 class ResourceScheduler:
@@ -21,7 +25,7 @@ class ResourceScheduler:
 
     def __init__(self) -> None:
         self._semaphores = {
-            resource: BoundedSemaphore(1)
+            resource: BoundedSemaphore(NOTE_CHUNK_WORKERS if resource == ProcessingResource.note_map else 1)
             for resource in ProcessingResource
         }
 
