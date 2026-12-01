@@ -23,7 +23,6 @@ export type SettingsNoteApiSectionProps = {
   protocol: AIProtocol;
   testMessage: string;
   testSucceeded: boolean;
-  thinkingEnabled: boolean;
   onApiKeyChange: (value: string) => void;
   onBaseUrlChange: (value: string) => void;
   onContextWindowTokensChange: (value: number) => void;
@@ -32,7 +31,6 @@ export type SettingsNoteApiSectionProps = {
   onProtocolChange: (value: AIProtocol) => void;
   onRefreshModels: () => void;
   onTestConnection: () => void;
-  onThinkingEnabledChange: (value: boolean) => void;
 };
 
 export function SettingsNoteApiSection({
@@ -48,7 +46,6 @@ export function SettingsNoteApiSection({
   protocol,
   testMessage,
   testSucceeded,
-  thinkingEnabled,
   onApiKeyChange,
   onBaseUrlChange,
   onContextWindowTokensChange,
@@ -56,22 +53,17 @@ export function SettingsNoteApiSection({
   onModelChange,
   onProtocolChange,
   onRefreshModels,
-  onTestConnection,
-  onThinkingEnabledChange
+  onTestConnection
 }: SettingsNoteApiSectionProps) {
   function applyPreset(
     nextProtocol: AIProtocol,
     nextBaseUrl: string,
-    suggestedContextWindow?: number,
-    suggestedThinkingEnabled?: boolean
+    suggestedContextWindow?: number
   ) {
     onProtocolChange(nextProtocol);
     onBaseUrlChange(nextBaseUrl);
     if (suggestedContextWindow && contextWindowTokens <= 32768) {
       onContextWindowTokensChange(suggestedContextWindow);
-    }
-    if (suggestedThinkingEnabled !== undefined) {
-      onThinkingEnabledChange(suggestedThinkingEnabled);
     }
   }
 
@@ -99,7 +91,7 @@ export function SettingsNoteApiSection({
         <button type="button" onClick={() => applyPreset("openai_chat_completions", QWEN_BASE_URL)}>
           Qwen
         </button>
-        <button type="button" onClick={() => applyPreset("openai_chat_completions", BIGMODEL_CHAT_BASE_URL, 131072, false)}>
+        <button type="button" onClick={() => applyPreset("openai_chat_completions", BIGMODEL_CHAT_BASE_URL, 131072)}>
           智谱 Chat
         </button>
         <button type="button" onClick={() => applyPreset("openai_responses", BIGMODEL_RESPONSES_BASE_URL)}>
@@ -168,24 +160,8 @@ export function SettingsNoteApiSection({
         </label>
       </div>
       <p className="field-help token-budget-help">
-        上下文窗口用于长字幕自动切片；输出预留用于保留生成空间（OpenAI Chat 开启思考模式时不强行传 max_tokens 截断模型，避免思考挤空正文）。
+        上下文窗口用于长字幕自动切片；最大输出用于控制输出上限并预留输入空间（系统默认跳过模型深度思考，保证结构化笔记快速稳定生成）。
       </p>
-      <label className="thinking-toggle">
-        <input
-          checked={thinkingEnabled}
-          onChange={(event) => onThinkingEnabledChange(event.target.checked)}
-          type="checkbox"
-        />
-        <span>
-          <strong>启用模型思考模式</strong>
-          <small>关闭后会跳过深度推理，结构化笔记通常快 2–3 倍；开启后不再用小额 max_tokens 截断思考。</small>
-        </span>
-      </label>
-      {thinkingEnabled && protocol === "anthropic_messages" && maxOutputTokens <= 8192 ? (
-        <p className="inline-error" role="status">
-          Anthropic 协议必须显式发送 max_tokens 且包含思考消耗；开启思考建议将输出上限调高至 32768+。
-        </p>
-      ) : null}
       <label className="field">
         <span className="field-label">
           <KeyRound size={15} />

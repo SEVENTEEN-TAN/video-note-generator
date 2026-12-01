@@ -54,7 +54,7 @@ export function useSettings(onRefreshHealth: () => Promise<void>): SettingsContr
     fetchUserSettings()
       .then((loadedSettings) => {
         if (mountedRef.current && loadEpochRef.current === loadEpoch) {
-          setSettings(loadedSettings);
+          setSettings({ ...loadedSettings, note_thinking_enabled: false });
         }
       })
       .catch(() => undefined);
@@ -79,7 +79,7 @@ export function useSettings(onRefreshHealth: () => Promise<void>): SettingsContr
       if (!mountedRef.current) {
         return;
       }
-      setSettings(savedSettings);
+      setSettings({ ...savedSettings, note_thinking_enabled: false });
       await onRefreshHealthRef.current();
       if (mountedRef.current) {
         setSettingsMessage("设置已保存到本地配置文件。");

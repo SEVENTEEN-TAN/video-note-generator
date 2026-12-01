@@ -536,7 +536,6 @@ export function App() {
           maxOutputTokens: noteMaxOutputTokens,
           testMessage: noteConnectionTestMessage,
           testSucceeded: noteConnectionTestSucceeded,
-          thinkingEnabled: noteThinkingEnabled,
           onApiKeyChange: (value) => updateSetting("note_api_key", value),
           onBaseUrlChange: (value) => updateSetting("note_base_url", value),
           onModelChange: (value) => updateSetting("note_model", value),
@@ -544,8 +543,7 @@ export function App() {
           onContextWindowTokensChange: (value) => updateSetting("note_context_window_tokens", value),
           onMaxOutputTokensChange: (value) => updateSetting("note_max_output_tokens", value),
           onRefreshModels: () => void refreshNoteModels(),
-          onTestConnection: () => void testNoteConnection(),
-          onThinkingEnabledChange: (value) => updateSetting("note_thinking_enabled", value)
+          onTestConnection: () => void testNoteConnection()
         }}
         transcription={{
           cudaInstall,

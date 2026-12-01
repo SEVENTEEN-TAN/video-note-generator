@@ -846,7 +846,55 @@ def _json_retry_instruction(text: str, exc: BaseException) -> str:
 
 
 MAX_BINARY_SPLIT_DEPTH = 2
+MAX_TIMEOUT_RETRIES = 1
 _JOB_THINKING_FALLBACK: ContextVar[list[bool] | None] = ContextVar("_job_thinking_fallback", default=None)
+
+
+def _collect_chat_completion(
+    response: object,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> tuple[str, str, str | None, object | None]:
+    """Extract (content, reasoning_content, finish_reason, usage) from a sync or streamed chat completion."""
+    if hasattr(response, "choices"):
+        choice = response.choices[0]
+        message = choice.message
+        return (
+            str(getattr(message, "content", None) or ""),
+            str(getattr(message, "reasoning_content", None) or ""),
+            getattr(choice, "finish_reason", None),
+            getattr(response, "usage", None),
+        )
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    finish_reason: str | None = None
+    usage: object | None = None
+    try:
+        for chunk in response:  # type: ignore[union-attr]
+            if is_cancelled and is_cancelled():
+                raise LLMError("Note generation was cancelled.")
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                usage = chunk_usage
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            choice = choices[0]
+            if getattr(choice, "finish_reason", None):
+                finish_reason = choice.finish_reason
+            delta = getattr(choice, "delta", None)
+            if delta is None:
+                continue
+            piece = getattr(delta, "content", None)
+            if piece:
+                content_parts.append(str(piece))
+            reason_piece = getattr(delta, "reasoning_content", None)
+            if reason_piece:
+                reasoning_parts.append(str(reason_piece))
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+    return "".join(content_parts), "".join(reasoning_parts), finish_reason, usage
 
 
 def _is_job_thinking_disabled() -> bool:
@@ -893,6 +941,8 @@ def call_note_model(
     last_error: Exception | None = None
     working_messages = list(messages)
     use_response_format = True
+    use_streaming = True
+    use_stream_options = True
     thinking_enabled = bool(config.note_thinking_enabled) and not _is_job_thinking_disabled()
     thinking_kwargs = chat_thinking_kwargs(
         config.note_base_url,
@@ -922,6 +972,7 @@ def call_note_model(
                 thinking_disabled=not thinking_enabled,
             )
         transient_retries = 0
+        timeout_retries = 0
         while True:
             request_kwargs: dict[str, object] = {
                 "model": config.note_model,
@@ -932,9 +983,17 @@ def call_note_model(
                 request_kwargs["max_tokens"] = attempt_max_tokens
             if use_response_format:
                 request_kwargs["response_format"] = {"type": "json_object"}
+            if use_streaming:
+                request_kwargs["stream"] = True
+                if use_stream_options:
+                    request_kwargs["stream_options"] = {"include_usage": True}
             request_kwargs.update(thinking_kwargs)
             try:
-                response = client.chat.completions.create(**request_kwargs)
+                raw_response = client.chat.completions.create(**request_kwargs)
+                text, reasoning_content, finish_reason, usage_obj = _collect_chat_completion(
+                    raw_response,
+                    is_cancelled=is_cancelled,
+                )
                 break
             except BadRequestError as exc:
                 if debug_log:
@@ -952,6 +1011,13 @@ def call_note_model(
                             reason=str(exc),
                         )
                     continue
+                if use_streaming and use_stream_options and _is_unsupported_param_error(exc, "stream_options", "include_usage"):
+                    use_stream_options = False
+                    continue
+                if use_streaming and _is_unsupported_param_error(exc, "stream"):
+                    use_streaming = False
+                    use_stream_options = False
+                    continue
                 if "extra_body" in thinking_kwargs and _is_unsupported_param_error(exc, "thinking", "extra_body"):
                     thinking_kwargs.pop("extra_body", None)
                     continue
@@ -960,16 +1026,23 @@ def call_note_model(
                     continue
                 raise
             except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as exc:
-                transient_retries += 1
-                if transient_retries <= MAX_TRANSIENT_API_RETRIES:
-                    delay = _retry_delay_seconds(exc, transient_retries)
+                if isinstance(exc, APITimeoutError):
+                    timeout_retries += 1
+                    retry_limit = MAX_TIMEOUT_RETRIES
+                    retry_count = timeout_retries
+                else:
+                    transient_retries += 1
+                    retry_limit = MAX_TRANSIENT_API_RETRIES
+                    retry_count = transient_retries
+                if retry_count <= retry_limit:
+                    delay = _retry_delay_seconds(exc, retry_count)
                     if debug_log:
                         debug_log.event(
                             "note_model_call",
                             "rate_limit_retry" if isinstance(exc, RateLimitError) else "transient_api_retry",
                             context=debug_context,
                             attempt=attempt,
-                            retry=transient_retries,
+                            retry=retry_count,
                             delay_seconds=round(delay, 2),
                             exception_type=type(exc).__name__,
                             status_code=getattr(getattr(exc, "response", None), "status_code", None),
@@ -983,13 +1056,9 @@ def call_note_model(
                 if debug_log:
                     _log_note_api_error(debug_log, debug_context, attempt, exc)
                 raise
-        choice = response.choices[0]
-        message = choice.message
-        text = message.content or ""
-        reasoning_content = getattr(message, "reasoning_content", None) or ""
-        finish_reason = getattr(choice, "finish_reason", None)
-        completion_tokens = _response_usage_value(response, "completion_tokens")
-        reasoning_tokens = _reasoning_tokens(response)
+        usage_holder = type("_UsageHolder", (), {"usage": usage_obj})()
+        completion_tokens = _response_usage_value(usage_holder, "completion_tokens")
+        reasoning_tokens = _reasoning_tokens(usage_holder)
         response_file = ""
         if debug_log:
             response_file = f"{_safe_debug_context(debug_context)}-model-response-attempt-{attempt}.txt"
@@ -1003,7 +1072,7 @@ def call_note_model(
                 response_length=len(text),
                 reasoning_content_length=len(str(reasoning_content)),
                 finish_reason=finish_reason,
-                prompt_tokens=_response_usage_value(response, "prompt_tokens"),
+                prompt_tokens=_response_usage_value(usage_holder, "prompt_tokens"),
                 completion_tokens=completion_tokens,
                 reasoning_tokens=reasoning_tokens,
             )

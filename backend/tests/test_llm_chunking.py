@@ -1484,3 +1484,63 @@ def test_binary_split_retry_stops_at_max_split_depth(tmp_path, monkeypatch) -> N
     assert not any(ctx.count("-left") + ctx.count("-right") > 2 for ctx in contexts)
 
 
+def test_call_note_model_streams_chunks_and_caps_timeout_retries(monkeypatch) -> None:
+    import httpx
+    from openai import APITimeoutError
+
+    calls: list[dict] = []
+
+    class FakeStream:
+        def __init__(self, chunks):
+            self._chunks = chunks
+            self.closed = False
+
+        def __iter__(self):
+            return iter(self._chunks)
+
+        def close(self):
+            self.closed = True
+
+    stream_obj = FakeStream([
+        type("Chunk", (), {"usage": None, "choices": [type("C", (), {"finish_reason": None, "delta": type("D", (), {"content": '{"title":"Streamed",', "reasoning_content": ""})()})()]})(),
+        type("Chunk", (), {"usage": None, "choices": [type("C", (), {"finish_reason": "stop", "delta": type("D", (), {"content": '"summary":"Fast","chapters":[],"key_moments":[]}', "reasoning_content": ""})()})()]})(),
+        type("Chunk", (), {"usage": type("U", (), {"prompt_tokens": 100, "completion_tokens": 25})(), "choices": []})(),
+    ])
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return stream_obj
+
+    monkeypatch.setattr(llm, "make_client", lambda *_args, **_kwargs: type("Client", (), {"chat": type("Chat", (), {"completions": FakeCompletions()})()})())
+    config = JobConfig(
+        transcription_mode=TranscriptionMode.local_faster_whisper,
+        note_api_key="note-key",
+        note_language=NoteLanguage.zh,
+        original_filename="demo.mp4",
+    )
+
+    draft = llm.call_note_model(config, [{"role": "user", "content": "hello"}])
+
+    assert draft.title == "Streamed"
+    assert calls[0]["stream"] is True
+    assert stream_obj.closed is True
+
+    # Verify APITimeoutError retries at most MAX_TIMEOUT_RETRIES (1), not 4
+    timeout_attempts = {"count": 0}
+
+    class TimeoutCompletions:
+        def create(self, **_kwargs):
+            timeout_attempts["count"] += 1
+            raise APITimeoutError(request=httpx.Request("POST", "https://example.test/v1/chat/completions"))
+
+    monkeypatch.setattr(llm, "make_client", lambda *_args, **_kwargs: type("Client", (), {"chat": type("Chat", (), {"completions": TimeoutCompletions()})()})())
+    monkeypatch.setattr(llm, "_sleep_with_cancellation", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(APITimeoutError):
+        llm.call_note_model(config, [{"role": "user", "content": "hello"}])
+
+    assert timeout_attempts["count"] == 2
+
+
+
