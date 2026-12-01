@@ -1,4 +1,4 @@
-// OpenAPI-SHA256: 539896cc4a31ae054cf254a086a87f625485d99585f97e7c00cc54938acc92d6
+// OpenAPI-SHA256: 89f095f7631c2eb93d0753bc9e4e2a869d93dc0e272737df82ba7b33d5a0e85e
 export interface paths {
     "/api/ai/models": {
         parameters: {
@@ -717,7 +717,7 @@ export interface components {
             base_url: string;
             /**
              * Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             max_output_tokens: number;
             /** Model */
@@ -818,13 +818,13 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -871,13 +871,13 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -944,14 +944,14 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             /** @default zh */
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -993,13 +993,13 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -1080,13 +1080,13 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -1740,14 +1740,14 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             /** Note Language */
             note_language: string;
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /** Note Model */
@@ -2011,13 +2011,13 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -2063,12 +2063,12 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**
@@ -2199,14 +2199,14 @@ export interface components {
             note_base_url: string;
             /**
              * Note Context Window Tokens
-             * @default 32768
+             * @default 131072
              */
             note_context_window_tokens: number;
             /** @default zh */
             note_language: components["schemas"]["NoteLanguage"];
             /**
              * Note Max Output Tokens
-             * @default 8192
+             * @default 32768
              */
             note_max_output_tokens: number;
             /**

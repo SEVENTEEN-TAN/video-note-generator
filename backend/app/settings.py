@@ -68,8 +68,8 @@ class UserSettings(BaseModel):
     note_api_key: str = ""
     note_api_protocol: AIProtocol = AIProtocol.openai_chat_completions
     note_thinking_enabled: bool = False
-    note_context_window_tokens: int = Field(default=32_768, ge=8_192, le=2_000_000)
-    note_max_output_tokens: int = Field(default=8_192, ge=256, le=262_144)
+    note_context_window_tokens: int = Field(default=131_072, ge=8_192, le=2_000_000)
+    note_max_output_tokens: int = Field(default=32_768, ge=256, le=262_144)
     note_base_url: str = OPENAI_BASE_URL
     note_model: str = "gpt-5.5"
     note_language: NoteLanguage = NoteLanguage.zh

@@ -320,7 +320,7 @@ def test_ai_connection_api_uses_selected_protocol_and_thinking_mode(
     assert calls[0]["protocol"] == protocol
     assert calls[0]["thinking_enabled"] is thinking_enabled
     assert calls[0]["model"] == "model-test"
-    assert calls[0]["max_tokens"] == 8192
+    assert calls[0]["max_tokens"] == 32768
 
 
 def test_ai_connection_api_maps_provider_errors_to_bad_request(monkeypatch) -> None:

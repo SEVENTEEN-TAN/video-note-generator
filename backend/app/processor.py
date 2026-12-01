@@ -186,12 +186,12 @@ def write_job_metadata(
         "note_context_window_tokens": (
             note_config.note_context_window_tokens
             if note_config is not None
-            else int(existing.get("note_context_window_tokens") or 32_768)
+            else int(existing.get("note_context_window_tokens") or 131_072)
         ),
         "note_max_output_tokens": (
             note_config.note_max_output_tokens
             if note_config is not None
-            else int(existing.get("note_max_output_tokens") or 8_192)
+            else int(existing.get("note_max_output_tokens") or 32_768)
         ),
         "note_model": (
             note_config.note_model

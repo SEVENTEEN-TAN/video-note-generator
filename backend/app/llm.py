@@ -8,7 +8,7 @@ import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Literal
 
@@ -159,9 +159,9 @@ NOTE_SYSTEM_PROMPT = (
     "Return strict JSON only. Preserve timestamps for chapter navigation and frame extraction."
 )
 NOTE_MODEL_TIMEOUT_SECONDS = 180.0
-NOTE_CHUNK_MAX_TOKENS = 8_192
-NOTE_REDUCE_MAX_TOKENS = 8_192
-MAX_TRUNCATION_RETRY_TOKENS = 32_768
+NOTE_CHUNK_MAX_TOKENS = 32_768
+NOTE_REDUCE_MAX_TOKENS = 32_768
+MAX_TRUNCATION_RETRY_TOKENS = 65_536
 MIN_CONTEXT_SAFETY_RESERVE_TOKENS = 2_048
 MAX_CONTEXT_SAFETY_RESERVE_TOKENS = 8_192
 JSON_WRAPPER_KEYS = ("note", "draft", "data", "result", "output")
@@ -845,6 +845,35 @@ def _json_retry_instruction(text: str, exc: BaseException) -> str:
     )
 
 
+MAX_BINARY_SPLIT_DEPTH = 2
+_JOB_THINKING_FALLBACK: ContextVar[list[bool] | None] = ContextVar("_job_thinking_fallback", default=None)
+
+
+def _is_job_thinking_disabled() -> bool:
+    state = _JOB_THINKING_FALLBACK.get()
+    return bool(state and state[0])
+
+
+def _mark_job_thinking_disabled() -> None:
+    state = _JOB_THINKING_FALLBACK.get()
+    if state is not None:
+        state[0] = True
+
+
+def _is_reasoning_budget_exhausted(
+    finish_reason: object,
+    reasoning_tokens: int | None,
+    completion_tokens: int | None,
+    reasoning_content: object,
+    text: str,
+) -> bool:
+    if not (isinstance(finish_reason, str) and finish_reason.casefold() == "length"):
+        return False
+    if reasoning_tokens and completion_tokens and reasoning_tokens >= completion_tokens * 0.5:
+        return True
+    return len(str(reasoning_content or "")) >= 1000 and len(text.strip()) < 200
+
+
 def call_note_model(
     config: NoteGenerationConfig,
     messages: list[dict],
@@ -864,11 +893,15 @@ def call_note_model(
     last_error: Exception | None = None
     working_messages = list(messages)
     use_response_format = True
+    thinking_enabled = bool(config.note_thinking_enabled) and not _is_job_thinking_disabled()
     thinking_kwargs = chat_thinking_kwargs(
         config.note_base_url,
         config.note_model,
-        config.note_thinking_enabled,
+        thinking_enabled,
     )
+    # When thinking is enabled on OpenAI Chat Completions, omit max_tokens on the initial
+    # request so reasoning tokens do not starve the JSON output under a small local cap.
+    send_max_tokens = not thinking_enabled
     attempt_max_tokens = resolved_max_tokens
     for attempt in range(1, 3):
         if is_cancelled and is_cancelled():
@@ -883,19 +916,20 @@ def call_note_model(
                 note_model=config.note_model,
                 message_count=len(working_messages),
                 message_chars=sum(len(str(message.get("content") or "")) for message in working_messages),
-                max_tokens=attempt_max_tokens,
+                max_tokens=attempt_max_tokens if send_max_tokens else None,
                 context_window_tokens=config.note_context_window_tokens,
                 input_budget_tokens=note_input_budget_tokens(config),
-                thinking_disabled=not config.note_thinking_enabled,
+                thinking_disabled=not thinking_enabled,
             )
         transient_retries = 0
         while True:
-            request_kwargs = {
+            request_kwargs: dict[str, object] = {
                 "model": config.note_model,
                 "messages": working_messages,
                 "temperature": 0.2,
-                "max_tokens": attempt_max_tokens,
             }
+            if send_max_tokens:
+                request_kwargs["max_tokens"] = attempt_max_tokens
             if use_response_format:
                 request_kwargs["response_format"] = {"type": "json_object"}
             request_kwargs.update(thinking_kwargs)
@@ -954,6 +988,8 @@ def call_note_model(
         text = message.content or ""
         reasoning_content = getattr(message, "reasoning_content", None) or ""
         finish_reason = getattr(choice, "finish_reason", None)
+        completion_tokens = _response_usage_value(response, "completion_tokens")
+        reasoning_tokens = _reasoning_tokens(response)
         response_file = ""
         if debug_log:
             response_file = f"{_safe_debug_context(debug_context)}-model-response-attempt-{attempt}.txt"
@@ -968,8 +1004,8 @@ def call_note_model(
                 reasoning_content_length=len(str(reasoning_content)),
                 finish_reason=finish_reason,
                 prompt_tokens=_response_usage_value(response, "prompt_tokens"),
-                completion_tokens=_response_usage_value(response, "completion_tokens"),
-                reasoning_tokens=_reasoning_tokens(response),
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
             )
         if isinstance(finish_reason, str) and finish_reason.casefold() == "content_filter":
             raise LLMError("Model response was filtered by content policy (finish_reason=content_filter).")
@@ -988,6 +1024,32 @@ def call_note_model(
                     error=str(exc),
                     **_json_error_details(text, exc),
                 )
+            reasoning_exhausted = thinking_enabled and _is_reasoning_budget_exhausted(
+                finish_reason,
+                reasoning_tokens,
+                completion_tokens,
+                reasoning_content,
+                text,
+            )
+            if reasoning_exhausted and attempt < 2:
+                # Thinking consumed the entire output budget and starved JSON output.
+                # Automatically disable thinking for the retry and subsequent chunks in this job.
+                thinking_enabled = False
+                send_max_tokens = True
+                thinking_kwargs = chat_thinking_kwargs(config.note_base_url, config.note_model, False)
+                _mark_job_thinking_disabled()
+                working_messages = list(messages)
+                if debug_log:
+                    debug_log.event(
+                        "note_model_call",
+                        "reasoning_budget_exhausted_fallback",
+                        context=debug_context,
+                        attempt=attempt,
+                        completion_tokens=completion_tokens,
+                        reasoning_tokens=reasoning_tokens,
+                        max_tokens=attempt_max_tokens,
+                    )
+                continue
             working_messages.append({"role": "assistant", "content": text})
             working_messages.append(
                 {
@@ -996,25 +1058,30 @@ def call_note_model(
                 }
             )
             if isinstance(finish_reason, str) and finish_reason.casefold() == "length" and attempt < 2:
-                next_max_tokens = max(
-                    attempt_max_tokens,
-                    min(
-                        attempt_max_tokens * 2,
-                        MAX_TRUNCATION_RETRY_TOKENS,
-                        config.note_max_output_tokens,
-                    ),
-                )
-                if next_max_tokens > attempt_max_tokens:
-                    if debug_log:
-                        debug_log.event(
-                            "note_model_call",
-                            "truncation_retry",
-                            context=debug_context,
-                            attempt=attempt,
-                            previous_max_tokens=attempt_max_tokens,
-                            next_max_tokens=next_max_tokens,
-                        )
-                    attempt_max_tokens = next_max_tokens
+                if not send_max_tokens:
+                    # A proxy enforced a small default cap when max_tokens was omitted; send an explicit generous cap.
+                    send_max_tokens = True
+                    attempt_max_tokens = max(attempt_max_tokens, NOTE_CHUNK_MAX_TOKENS)
+                else:
+                    next_max_tokens = max(
+                        attempt_max_tokens,
+                        min(
+                            attempt_max_tokens * 2,
+                            MAX_TRUNCATION_RETRY_TOKENS,
+                            config.note_max_output_tokens,
+                        ),
+                    )
+                    if next_max_tokens > attempt_max_tokens:
+                        if debug_log:
+                            debug_log.event(
+                                "note_model_call",
+                                "truncation_retry",
+                                context=debug_context,
+                                attempt=attempt,
+                                previous_max_tokens=attempt_max_tokens,
+                                next_max_tokens=next_max_tokens,
+                            )
+                        attempt_max_tokens = next_max_tokens
     if debug_log:
         debug_log.event("note_model_call", "failed", context=debug_context, error=str(last_error or "unknown"))
     raise LLMError(str(last_error) if last_error else "The model did not return a valid note draft.")
@@ -1167,7 +1234,10 @@ def generate_note_draft(
         segment_aliases=canonical_to_alias,
     )
     prompt_tokens = estimate_prompt_tokens(system_prompt) + estimate_prompt_tokens(user_prompt)
-    if prompt_tokens > note_input_budget_tokens(config):
+    if (
+        prompt_tokens > min(note_input_budget_tokens(config), MAX_OPTIMAL_MAP_CHUNK_TOKENS)
+        or len(segments) > MAX_OPTIMAL_MAP_CHUNK_SEGMENTS
+    ):
         if debug_log:
             return generate_chunked_note_draft(config, duration, segments, system_prompt, debug_log=debug_log)
         return generate_chunked_note_draft(config, duration, segments, system_prompt)
@@ -1255,29 +1325,33 @@ def generate_chunked_note_draft_with_chunks(
             raise LLMError("Note generation was cancelled.") from exc
 
     check_cancelled()
-    results = generate_chunk(0, "", 0)
-    if len(chunks) > 1:
-        with ThreadPoolExecutor(max_workers=NOTE_CHUNK_WORKERS) as pool:
-            for start in range(1, len(chunks), NOTE_CHUNK_WORKERS):
-                check_cancelled()
-                prior_context = _build_prior_context([result.draft for result in results])
-                batch = [
-                    pool.submit(copy_context().run, generate_chunk, index, prior_context, slot)
-                    for slot, index in enumerate(range(start, min(start + NOTE_CHUNK_WORKERS, len(chunks))))
-                ]
-                for future in batch:
-                    results.extend(future.result())
-    check_cancelled()
-    for result in results:
-        result.draft = anchor_note_draft_to_segments(result.draft, result.segments, duration)
-    chunk_drafts = [result.draft for result in results]
-    if len(chunk_drafts) == 1 and results[0].status == "succeeded":
-        return chunk_drafts[0], results
-    if debug_log:
-        reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt, debug_log=debug_log)
-    else:
-        reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt)
-    return anchor_note_draft_to_segments(reduced, segments, duration), results
+    thinking_fallback_token = _JOB_THINKING_FALLBACK.set([False])
+    try:
+        results = generate_chunk(0, "", 0)
+        if len(chunks) > 1:
+            with ThreadPoolExecutor(max_workers=NOTE_CHUNK_WORKERS) as pool:
+                for start in range(1, len(chunks), NOTE_CHUNK_WORKERS):
+                    check_cancelled()
+                    prior_context = _build_prior_context([result.draft for result in results])
+                    batch = [
+                        pool.submit(copy_context().run, generate_chunk, index, prior_context, slot)
+                        for slot, index in enumerate(range(start, min(start + NOTE_CHUNK_WORKERS, len(chunks))))
+                    ]
+                    for future in batch:
+                        results.extend(future.result())
+        check_cancelled()
+        for result in results:
+            result.draft = anchor_note_draft_to_segments(result.draft, result.segments, duration)
+        chunk_drafts = [result.draft for result in results]
+        if len(chunk_drafts) == 1 and results[0].status == "succeeded":
+            return chunk_drafts[0], results
+        if debug_log:
+            reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt, debug_log=debug_log)
+        else:
+            reduced = reduce_note_drafts(config, duration, chunk_drafts, system_prompt)
+        return anchor_note_draft_to_segments(reduced, segments, duration), results
+    finally:
+        _JOB_THINKING_FALLBACK.reset(thinking_fallback_token)
 
 
 def _build_prior_context(completed_drafts: list[NoteDraft]) -> str:
@@ -1324,6 +1398,7 @@ def _transcribe_note_chunk_with_retry(
     debug_log: TaskDebugLog | None = None,
     debug_suffix: str = "",
     is_cancelled: Callable[[], bool] | None = None,
+    split_depth: int = 0,
 ) -> list[NoteChunkResult]:
     """Transcribe one chunk; on failure, binary-split and retry each half.
 
@@ -1373,13 +1448,14 @@ def _transcribe_note_chunk_with_retry(
     except LLMRequestError:
         raise
     except LLMError as exc:
-        if len(chunk) >= MIN_CHUNK_SEGMENTS_FOR_BINARY_RETRY * 2:
+        if split_depth < MAX_BINARY_SPLIT_DEPTH and len(chunk) >= MIN_CHUNK_SEGMENTS_FOR_BINARY_RETRY * 2:
             if debug_log:
                 debug_log.event(
                     "generate_chunked_note_draft",
                     "binary_split_retry",
                     context=debug_context,
                     segment_count=len(chunk),
+                    split_depth=split_depth + 1,
                     error=str(exc),
                 )
             midpoint = len(chunk) // 2
@@ -1398,6 +1474,7 @@ def _transcribe_note_chunk_with_retry(
                 debug_log=debug_log,
                 debug_suffix=f"{debug_suffix}-left",
                 is_cancelled=is_cancelled,
+                split_depth=split_depth + 1,
             )
             results.extend(left_results)
             right_prior_context = "\n".join(
@@ -1412,10 +1489,11 @@ def _transcribe_note_chunk_with_retry(
                     chunk_index=chunk_index,
                     chunk_count=chunk_count,
                     prior_context=right_prior_context,
-                adjacent_context=adjacent_context,
+                    adjacent_context=adjacent_context,
                     debug_log=debug_log,
                     debug_suffix=f"{debug_suffix}-right",
                     is_cancelled=is_cancelled,
+                    split_depth=split_depth + 1,
                 )
             )
             return results

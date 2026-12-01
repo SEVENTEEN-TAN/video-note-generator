@@ -437,6 +437,8 @@ def test_generate_note_draft_uses_chunked_path_for_long_transcript(monkeypatch) 
     config = JobConfig(
         transcription_mode=TranscriptionMode.local_faster_whisper,
         note_api_key="note-key",
+        note_context_window_tokens=32768,
+        note_max_output_tokens=8192,
         note_language=NoteLanguage.zh,
         original_filename="long.mp4",
     )
@@ -479,6 +481,8 @@ def test_reduce_prompt_compacts_when_full_reduce_is_too_large(monkeypatch) -> No
     config = JobConfig(
         transcription_mode=TranscriptionMode.local_faster_whisper,
         note_api_key="note-key",
+        note_context_window_tokens=32768,
+        note_max_output_tokens=8192,
         note_language=NoteLanguage.zh,
         original_filename="long.mp4",
     )
@@ -759,6 +763,8 @@ def test_generate_chunked_note_draft_uses_note_language_for_skipped_chunk_fallba
     config = JobConfig(
         transcription_mode=TranscriptionMode.local_faster_whisper,
         note_api_key="note-key",
+        note_context_window_tokens=32768,
+        note_max_output_tokens=8192,
         note_language=NoteLanguage.zh,
         original_filename="long.mp4",
     )
@@ -1362,4 +1368,119 @@ def test_call_note_model_retries_transient_rate_limit_with_backoff(monkeypatch) 
     assert attempts["count"] == 3
     assert len(sleeps) == 2
     assert all(delay > 0 for delay in sleeps)
+
+
+def test_call_note_model_disables_thinking_on_retry_when_reasoning_exhausts_budget(tmp_path, monkeypatch) -> None:
+    calls: list[dict] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return type(
+                    "Resp",
+                    (),
+                    {
+                        "usage": type(
+                            "Usage",
+                            (),
+                            {
+                                "prompt_tokens": 19418,
+                                "completion_tokens": 8192,
+                                "completion_tokens_details": type("Details", (), {"reasoning_tokens": 8191})(),
+                            },
+                        )(),
+                        "choices": [
+                            type(
+                                "Choice",
+                                (),
+                                {
+                                    "finish_reason": "length",
+                                    "message": type(
+                                        "Msg",
+                                        (),
+                                        {"content": "", "reasoning_content": "thought " * 2000},
+                                    )(),
+                                },
+                            )()
+                        ],
+                    },
+                )()
+            return type(
+                "Resp",
+                (),
+                {
+                    "usage": type("Usage", (), {"prompt_tokens": 19418, "completion_tokens": 1200})(),
+                    "choices": [
+                        type(
+                            "Choice",
+                            (),
+                            {
+                                "finish_reason": "stop",
+                                "message": type(
+                                    "Msg",
+                                    (),
+                                    {"content": '{"title":"Recovered","summary":"Fast JSON","chapters":[],"key_moments":[]}'},
+                                )(),
+                            },
+                        )()
+                    ],
+                },
+            )()
+
+    class FakeClient:
+        chat = type("Chat", (), {"completions": FakeCompletions()})()
+
+    monkeypatch.setattr(llm, "make_client", lambda *_args, **_kwargs: FakeClient())
+    config = JobConfig(
+        transcription_mode=TranscriptionMode.local_faster_whisper,
+        note_api_key="note-key",
+        note_base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+        note_model="glm-5.4",
+        note_thinking_enabled=True,
+        note_max_output_tokens=8192,
+        note_language=NoteLanguage.zh,
+        original_filename="demo.mp4",
+    )
+    debug_log = TaskDebugLog(tmp_path)
+
+    draft = llm.call_note_model(config, [{"role": "user", "content": "chunk"}], debug_log=debug_log)
+
+    assert draft.title == "Recovered"
+    assert len(calls) == 2
+    assert "max_tokens" not in calls[0]
+    assert "extra_body" not in calls[0]
+    assert calls[1]["max_tokens"] == 8192
+    assert calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert len(calls[1]["messages"]) == 1  # No empty assistant turn injected
+    assert "reasoning_budget_exhausted_fallback" in (tmp_path / "debug.log").read_text(encoding="utf-8")
+
+
+def test_binary_split_retry_stops_at_max_split_depth(tmp_path, monkeypatch) -> None:
+    contexts: list[str] = []
+
+    def fake_call_note_model(_config, _messages, **kwargs):
+        ctx = kwargs.get("debug_context", "")
+        if ctx == "note-reduce":
+            return NoteDraft(title="merged", summary="ok")
+        contexts.append(ctx)
+        raise llm.LLMError("Model returned invalid note JSON: empty")
+
+    monkeypatch.setattr(llm, "call_note_model", fake_call_note_model)
+    monkeypatch.setattr(llm, "MIN_CHUNK_SEGMENTS_FOR_BINARY_RETRY", 2)
+
+    segments = [TranscriptSegment(start=i, end=i + 1, text=f"seg {i}") for i in range(64)]
+    config = JobConfig(
+        transcription_mode=TranscriptionMode.local_faster_whisper,
+        note_api_key="note-key",
+        note_language=NoteLanguage.en,
+        original_filename="long.mp4",
+    )
+
+    llm.generate_chunked_note_draft(config, duration=64, segments=segments, system_prompt="system", debug_log=TaskDebugLog(tmp_path))
+
+    # Depth 0 (1) + depth 1 (2) + depth 2 (4) = 7 calls max, never recursing to depth 3+
+    assert len(contexts) == 7
+    assert not any(ctx.count("-left") + ctx.count("-right") > 2 for ctx in contexts)
+
 

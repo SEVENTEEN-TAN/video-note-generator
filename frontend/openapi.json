@@ -12,7 +12,7 @@
             "type": "string"
           },
           "max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "maximum": 262144.0,
             "minimum": 256.0,
             "title": "Max Output Tokens",
@@ -216,7 +216,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
@@ -224,7 +224,7 @@
             "$ref": "#/components/schemas/NoteLanguage"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "title": "Note Max Output Tokens",
             "type": "integer"
           },
@@ -281,7 +281,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
@@ -289,7 +289,7 @@
             "$ref": "#/components/schemas/NoteLanguage"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "title": "Note Max Output Tokens",
             "type": "integer"
           },
@@ -385,7 +385,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
@@ -394,7 +394,7 @@
             "default": "zh"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "title": "Note Max Output Tokens",
             "type": "integer"
           },
@@ -446,7 +446,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
@@ -454,7 +454,7 @@
             "$ref": "#/components/schemas/NoteLanguage"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "title": "Note Max Output Tokens",
             "type": "integer"
           },
@@ -554,7 +554,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
@@ -562,7 +562,7 @@
             "$ref": "#/components/schemas/NoteLanguage"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "title": "Note Max Output Tokens",
             "type": "integer"
           },
@@ -2126,7 +2126,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
@@ -2135,7 +2135,7 @@
             "type": "string"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "title": "Note Max Output Tokens",
             "type": "integer"
           },
@@ -2748,7 +2748,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "maximum": 2000000.0,
             "minimum": 8192.0,
             "title": "Note Context Window Tokens",
@@ -2758,7 +2758,7 @@
             "$ref": "#/components/schemas/NoteLanguage"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "maximum": 262144.0,
             "minimum": 256.0,
             "title": "Note Max Output Tokens",
@@ -2832,14 +2832,14 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "maximum": 2000000.0,
             "minimum": 8192.0,
             "title": "Note Context Window Tokens",
             "type": "integer"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "maximum": 262144.0,
             "minimum": 256.0,
             "title": "Note Max Output Tokens",
@@ -3052,7 +3052,7 @@
             "type": "string"
           },
           "note_context_window_tokens": {
-            "default": 32768,
+            "default": 131072,
             "maximum": 2000000.0,
             "minimum": 8192.0,
             "title": "Note Context Window Tokens",
@@ -3063,7 +3063,7 @@
             "default": "zh"
           },
           "note_max_output_tokens": {
-            "default": 8192,
+            "default": 32768,
             "maximum": 262144.0,
             "minimum": 256.0,
             "title": "Note Max Output Tokens",
